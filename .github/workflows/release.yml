@@ -52,7 +52,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      RUSTFLAGS: -C target-feature=+crt-static
+      RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ runner.temp }}=/tmp"
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml
@@ -76,6 +76,8 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ env.HOME }}=/build"
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml

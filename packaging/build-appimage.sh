@@ -13,6 +13,8 @@ if [ ! -f "$BIN" ]; then
   exit 1
 fi
 
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src"
+
 rm -rf "$APPDIR"
 mkdir -p \
   "$APPDIR/usr/bin" \

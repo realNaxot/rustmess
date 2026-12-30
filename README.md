@@ -91,8 +91,10 @@ to build the AppImage locally after `cargo build --release`:
 ./packaging/build-appimage.sh
 ```
 
-50% me, 50% claude :3
+### credits
+
+the original Windows project ([matimh/rustmess](https://github.com/matimh/rustmess)) was created 50% by its author and 50% with Claude. this Linux fork and its added features were built 100% with Antigravity.
 
 ### contact
 
-<a href="https://matimh.eu/contact"><img src="docs/assets/contact.webp" width="100%" alt="have a plan? write to hello@matimh.fun"></a>
+you can reach me at [naxot.pl](https://naxot.pl). for the original upstream project, see [matimh/rustmess](https://github.com/matimh/rustmess).
