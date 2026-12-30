@@ -58,6 +58,7 @@ pushes have `request_id: null` and arrive on the stream of their sync database.
 | Label | Task | Payload | Queue |
 |---|---|---|---|
 | 21 | mark read | `thread_id, last_read_watermark_ts, sync_group` | thread key |
+| 29 | send reaction | `thread_key, timestamp_ms, message_id, actor_id, reaction, reaction_style, sync_group, send_attribution` (empty `reaction` removes) | `["reaction","<message_id>"]` |
 | 46 | send message | `thread_id, otid, source, send_type, sync_group, mark_thread_read, text, initiating_source, skip_url_preview_gen, text_has_links, multitab_env, metadata_dataclass` | thread key |
 | 228 | older messages | `thread_key, direction: 0, reference_timestamp_ms, reference_message_id, sync_group: 1, cursor` | `mrq.<thread>` |
 
@@ -81,7 +82,9 @@ Argument positions used by RustMess:
 | `deleteThenInsertThread`, `updateOrInsertThread` | 0 last activity, 1 last read, 2 snippet, 3 name, 4 picture, 7 thread key, 9 thread type |
 | `verifyContactRowExists` | 0 id, 2 picture, 3 name |
 | `deleteThenInsertContact` | 0 id, 2 picture, 9 name |
-| `addParticipantIdToGroupThread` | 0 thread key, 1 contact id, 5 nickname |
+| `addParticipantIdToGroupThread` | 0 thread key, 1 contact id, 2 read watermark ms, 4 delivered watermark ms, 5 nickname |
+| `updateReadReceipt` | 0 read watermark ms, 1 thread key, 2 contact id |
+| `updateDeliveryReceipt` | 0 delivered watermark ms, 1 thread key, 2 contact id |
 | `upsertMessage` | 0 text, 3 thread key, 5 timestamp, 8 message id, 9 otid, 10 sender id, 12 is admin, 17 is unsent, 28 reply text |
 | `insertBlobAttachment` | 0 filename, 3 playable url, 8 preview url, 14 width, 15 height, 27 thread key, 29 type, 32 message id |
 | `insertNewMessageRange` | 0 thread key, 1 min timestamp, 3 min message id, 7 has more before |
@@ -183,3 +186,12 @@ also uploads what it sends itself (`WMIMinosPublisher`).
 
 Removing a device: `iq type="set" xmlns="fbid:devices"` with `remove id` and `identity`.
 RustMess does not use it.
+
+### Reactions and read receipts
+
+- **Reactions:** encoded as `ConsumerApplication` `ReactionMessage` (`[1, 4, 2, 1, 1, 1, 16]` with
+  field 1 `MessageKey { 1: remoteJID, 2: fromMe, 3: ID }`, field 2 `text` — empty string removes —
+  and field 4 `senderTimestampMS`). Sent as `<message type="reaction">` with `<meta decrypt-fail="hide"/>`
+  and `decrypt-fail="hide"` on each `<enc>` node.
+- **Read receipts:** incoming `<receipt type="read" from="<peer>@msgr" t="<unix seconds>">`
+  stanzas advance that peer's `read_ms` watermark locally for the matching one-to-one thread.

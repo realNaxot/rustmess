@@ -4,6 +4,14 @@ All notable changes to RustMess are documented here. Each GitHub Release publish
 the matching section along with a Linux AppImage (`RustMess-x86_64.AppImage`),
 a Windows executable (`rustmess.exe`), and SHA-256 checksums for both.
 
+## v0.2.0
+
+### Added
+- **Dark mode:** follows the system appearance by default (live-updating via `observe_window_appearance`) and adds a light/dark toggle button in the sidebar header persisted at `~/.rustmess/theme`.
+- **Open-source Twemoji reactions:** embeds 24 Twemoji SVGs (CC-BY 4.0, attributed in `assets/emojis/LICENSE`), renders grouped clickable reaction pills under messages, and adds both a react button and right-click `React` menu item with an inline emoji picker.
+- **Sending reactions:** supports adding, toggling, and removing reactions in regular Lightspeed chats (task label `29`) and end-to-end encrypted chats (`ConsumerApplication` `ReactionMessage` with `type="reaction"` and `decrypt-fail="hide"`).
+- **Read receipts ("Seen" status):** tracks per-participant read and delivery watermarks from `addParticipantIdToGroupThread`, `updateReadReceipt`, `updateDeliveryReceipt`, and live E2EE `<receipt type="read">` stanzas; displays outgoing delivery/read ticks (`Sending…`, `Sent`, `Delivered`, `Seen`) and `Seen` / `Seen by …` captions.
+
 ## v0.1.1
 
 ### Added

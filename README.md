@@ -8,7 +8,9 @@ the numbers come from a release build with a small invented inbox and one chat o
 
 ### what it does
 
-- **all your chats** in one list, with search, unread dots and pictures. new messages arrive over one open connection, without polling.
+- **all your chats** in one list, with search, unread dots, read receipts (`Seen` / `Seen by …`), and pictures. new messages arrive over one open connection, without polling.
+- **reactions with open-source emojis.** react to messages (or click any reaction pill to toggle) using 24 embedded [Twemoji](https://github.com/jdecked/twemoji) SVGs (CC-BY 4.0, see [assets/emojis/LICENSE](assets/emojis/LICENSE)). works in both normal and encrypted one-to-one chats.
+- **dark mode.** follows your system appearance automatically, with a light/dark toggle in the sidebar header saved to `~/.rustmess/theme`.
 - **encrypted chats** open after you enter your Messenger PIN. history, photos, reactions, edits and replies are decrypted on your computer.
 - **writing** in normal chats, and text in encrypted one-to-one chats.
 - **your session stays with you.** you sign in on Facebook's own page, RustMess never sees your password or PIN, and everything it keeps stays on your computer, behind Windows Credential Manager or your Linux Secret Service keyring (GNOME Keyring, KDE `ksecretd`, etc.).
@@ -18,7 +20,7 @@ the numbers come from a release build with a small invented inbox and one chat o
 - encrypted groups
 - sending photos and files
 - videos, voice messages and files from encrypted chats, you only see that they are there
-- read receipts in encrypted chats
+- sending read receipts in encrypted chats (incoming E2EE `<receipt type="read">` receipts are shown)
 
 ### before you use it
 
