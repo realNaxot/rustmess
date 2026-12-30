@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
+    fs,
     ops::Range,
+    path::PathBuf,
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -10,7 +12,7 @@ use futures::StreamExt;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable, TitleBar,
+        ActiveTheme, Disableable, Icon, Sizable, Theme, ThemeMode, TitleBar,
         avatar::Avatar,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -59,6 +61,49 @@ impl Thread {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    fn path() -> Option<PathBuf> {
+        Some(std::env::home_dir()?.join(".rustmess").join("theme"))
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::path() else { return Self::System };
+        match fs::read_to_string(path).ok().as_deref().map(str::trim) {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn save(self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        let value = match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        };
+        fs::write(path, value).ok();
+    }
+
+    fn apply(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::System => Theme::sync_system_appearance(Some(window), cx),
+            Self::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+            Self::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        }
+    }
+}
+
 pub struct RustMess {
     agent: Agent,
     store: Store,
@@ -73,6 +118,7 @@ pub struct RustMess {
     busy: bool,
     error: Option<SharedString>,
     offline: Option<SharedString>,
+    theme_pref: ThemePreference,
 
     chats: Vec<Chat>,
     visible: Vec<usize>,
@@ -89,6 +135,8 @@ pub struct RustMess {
 
 impl RustMess {
     pub fn new(agent: Agent, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let theme_pref = ThemePreference::load();
+        theme_pref.apply(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -109,6 +157,12 @@ impl RustMess {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.theme_pref == ThemePreference::System {
+                    Theme::sync_system_appearance(Some(window), cx);
+                    cx.notify();
+                }
+            }),
         ];
 
         let saved = cx.read_credentials(CREDENTIALS);
@@ -150,6 +204,7 @@ impl RustMess {
             busy: true,
             error: None,
             offline: None,
+            theme_pref,
             chats: Vec::new(),
             visible: Vec::new(),
             chat_scroll: UniformListScrollHandle::new(),
@@ -628,7 +683,19 @@ impl RustMess {
             )
     }
 
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_pref = if cx.theme().is_dark() {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        self.theme_pref.save();
+        self.theme_pref.apply(window, cx);
+        cx.notify();
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let dark = cx.theme().is_dark();
         let rows = uniform_list(
             "chats",
             self.visible.len(),
@@ -659,6 +726,15 @@ impl RustMess {
                                 .cleanable(true)
                                 .prefix(Icon::new(IconName::Search).small()),
                         ),
+                    )
+                    .child(
+                        Button::new("theme-toggle")
+                            .ghost()
+                            .icon(Icon::new(if dark { IconName::Sun } else { IconName::Moon }))
+                            .tooltip(if dark { "Switch to light mode" } else { "Switch to dark mode" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("sign-out")
