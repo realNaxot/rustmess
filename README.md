@@ -1,6 +1,6 @@
 <img src="docs/assets/hero.webp" width="100%" alt="RustMess, messenger for windows, written in rust and drawn on the gpu">
 
-RustMess is a small Messenger client for windows. the interface is native and drawn with [GPUI](https://www.gpui.rs), the library behind the Zed editor, so there is no electron and no web page behind the window. it talks straight to Facebook, without any server in between.
+RustMess is a small Messenger client for windows and linux. the interface is native and drawn with [GPUI](https://www.gpui.rs), the library behind the Zed editor, so there is no electron and no web page behind the window. it talks straight to Facebook, without any server in between.
 
 <p align="center"><img src="docs/assets/encrypted.webp" width="59%" alt="an encrypted chat waiting for the Messenger PIN"><img src="docs/assets/light.webp" width="41%" alt="native: a 20 MB exe, 80 MB of memory, about 1% of one core when idle"></p>
 
@@ -11,7 +11,7 @@ the numbers come from a release build with a small invented inbox and one chat o
 - **all your chats** in one list, with search, unread dots and pictures. new messages arrive over one open connection, without polling.
 - **encrypted chats** open after you enter your Messenger PIN. history, photos, reactions, edits and replies are decrypted on your computer.
 - **writing** in normal chats, and text in encrypted one-to-one chats.
-- **your session stays with you.** you sign in on Facebook's own page, RustMess never sees your password or PIN, and everything it keeps stays on your computer, behind Windows Credential Manager.
+- **your session stays with you.** you sign in on Facebook's own page, RustMess never sees your password or PIN, and everything it keeps stays on your computer, behind Windows Credential Manager or your Linux Secret Service keyring (GNOME Keyring, KDE `ksecretd`, etc.).
 
 ### what it doesn't do yet
 
@@ -30,10 +30,27 @@ take `rustmess.exe` from [releases](https://github.com/matimh/rustmess/releases)
 
 ### build it yourself
 
-you need [rust](https://rustup.rs), the visual studio c++ build tools and cmake.
+on **windows**, you need [rust](https://rustup.rs), the visual studio c++ build tools and cmake.
 
 ```powershell
 cargo run --release
+```
+
+on **linux** (wayland or x11), you need rust, cmake, clang, gtk3, webkit2gtk 4.1, dbus, xkbcommon, xcb, wayland, fontconfig, freetype and a vulkan driver, plus a running Secret Service daemon (`org.freedesktop.secrets`).
+
+with [distrobox](https://distrobox.it), you can recreate the ready-made container from [distrobox.ini](distrobox.ini):
+
+```bash
+distrobox assemble create
+distrobox enter rustmess -- cargo run --release
+```
+
+on ubuntu/debian, install:
+
+```bash
+sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libdbus-1-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
+  libfontconfig1-dev libfreetype6-dev cmake clang libclang-dev pkg-config
 ```
 
 `cargo test` runs without a Facebook account and never connects to it.

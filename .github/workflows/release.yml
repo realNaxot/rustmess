@@ -5,13 +5,9 @@ on:
   push:
     tags: ["v*"]
     branches: [main]
-    paths: [Cargo.lock, .github/workflows/release.yml]
 
 permissions:
   contents: write
-
-env:
-  RUSTFLAGS: -C target-feature=+crt-static
 
 defaults:
   run:
@@ -22,6 +18,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
+      RUSTFLAGS: -C target-feature=+crt-static
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
@@ -31,9 +28,31 @@ jobs:
           save-if: ${{ github.ref_type == 'branch' }}
       - run: cargo test --locked
 
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libdbus-1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
+            libfontconfig1-dev libfreetype6-dev cmake clang libclang-dev pkg-config
+      - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_type == 'branch' }}
+      - run: cargo test --locked
+
   build:
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml
@@ -47,26 +66,61 @@ jobs:
       - run: cd target/release && sha256sum rustmess.exe > rustmess.exe.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: rustmess
+          name: rustmess-windows
           path: |
             target/release/rustmess.exe
             target/release/rustmess.exe.sha256
           if-no-files-found: error
           retention-days: 1
 
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libdbus-1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
+            libfontconfig1-dev libfreetype6-dev cmake clang libclang-dev pkg-config
+      - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_type == 'branch' }}
+      - run: cargo build --release --locked
+      - run: cd target/release && sha256sum rustmess > rustmess.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustmess-linux
+          path: |
+            target/release/rustmess
+            target/release/rustmess.sha256
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [test, build]
+    needs: [test, test-linux, build, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: rustmess
-      - run: sha256sum -c rustmess.exe.sha256
+          name: rustmess-windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustmess-linux
+      - run: |
+          sha256sum -c rustmess.exe.sha256
+          sha256sum -c rustmess.sha256
       - name: Publish, unless the release is already there
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           gh release view "$GITHUB_REF_NAME" --json url ||
-            gh release create "$GITHUB_REF_NAME" rustmess.exe rustmess.exe.sha256 --verify-tag --generate-notes
+            gh release create "$GITHUB_REF_NAME" rustmess.exe rustmess.exe.sha256 rustmess rustmess.sha256 --verify-tag --generate-notes
