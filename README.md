@@ -26,7 +26,20 @@ this is not an official app and it has nothing to do with Meta. Facebook doesn't
 
 ### download
 
-take `rustmess.exe` from [releases](https://github.com/matimh/rustmess/releases) and run it. it needs 64-bit windows 10 or 11 with [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which most computers already have, only for the sign-in and PIN windows. the file isn't signed, so windows may warn you the first time.
+grab the latest build from [releases](https://github.com/realNaxot/rustmess/releases). every release includes SHA-256 checksums and release notes from [CHANGELOG.md](CHANGELOG.md).
+
+**linux (`RustMess-x86_64.AppImage`):**
+
+```bash
+chmod +x RustMess-x86_64.AppImage
+./RustMess-x86_64.AppImage
+```
+
+the AppImage expects your host to provide GTK 3, WebKitGTK 4.1 (`libwebkit2gtk-4.1`), a Vulkan driver, and a running Secret Service keyring (`org.freedesktop.secrets`, e.g. GNOME Keyring or KDE `ksecretd`) so WebKit helper processes and GPU drivers work cleanly across distros.
+
+**windows (`rustmess.exe`):**
+
+needs 64-bit windows 10 or 11 with [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which most computers already have, only for the sign-in and PIN windows. the file isn't signed, so windows may warn you the first time.
 
 ### build it yourself
 
@@ -59,11 +72,21 @@ the protocol is written down in [docs/protocol.md](docs/protocol.md).
 
 ### releases
 
-set the version in `Cargo.toml`, commit, then push a tag with the same number. github actions runs the tests, builds the exe and publishes it with a checksum.
+1. update [CHANGELOG.md](CHANGELOG.md) with a `## vX.Y.Z` section.
+2. bump `version` in `Cargo.toml` and run `cargo test` to sync `Cargo.lock`.
+3. commit, tag, and push:
 
-```powershell
+```bash
 git tag v0.1.1
 git push origin main v0.1.1
+```
+
+GitHub Actions tests and builds both platforms, packages the Linux AppImage via [packaging/build-appimage.sh](packaging/build-appimage.sh), verifies SHA-256 checksums, and publishes the release using the matching `CHANGELOG.md` section.
+
+to build the AppImage locally after `cargo build --release`:
+
+```bash
+./packaging/build-appimage.sh
 ```
 
 50% me, 50% claude :3

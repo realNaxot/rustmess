@@ -1,3 +1,7 @@
 /target
 .env
 *.key
+AppDir/
+*.AppImage
+*.AppImage.sha256
+appimagetool-*

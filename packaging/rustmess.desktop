@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustMess
+Comment=Native Messenger client
+Exec=rustmess
+Icon=rustmess
+Categories=Network;InstantMessaging;Chat;
+Terminal=false
+StartupWMClass=RustMess

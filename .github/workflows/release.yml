@@ -93,13 +93,13 @@ jobs:
         with:
           save-if: ${{ github.ref_type == 'branch' }}
       - run: cargo build --release --locked
-      - run: cd target/release && sha256sum rustmess > rustmess.sha256
+      - run: ./packaging/build-appimage.sh
       - uses: actions/upload-artifact@v7
         with:
           name: rustmess-linux
           path: |
-            target/release/rustmess
-            target/release/rustmess.sha256
+            RustMess-x86_64.AppImage
+            RustMess-x86_64.AppImage.sha256
           if-no-files-found: error
           retention-days: 1
 
@@ -108,6 +108,7 @@ jobs:
     needs: [test, test-linux, build, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: rustmess-windows
@@ -116,11 +117,31 @@ jobs:
           name: rustmess-linux
       - run: |
           sha256sum -c rustmess.exe.sha256
-          sha256sum -c rustmess.sha256
+          sha256sum -c RustMess-x86_64.AppImage.sha256
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 == "## " tag { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
       - name: Publish, unless the release is already there
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --json url ||
-            gh release create "$GITHUB_REF_NAME" rustmess.exe rustmess.exe.sha256 rustmess rustmess.sha256 --verify-tag --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --json url >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists"
+            exit 0
+          fi
+          if [ -s RELEASE_NOTES.md ]; then
+            gh release create "$GITHUB_REF_NAME" \
+              rustmess.exe rustmess.exe.sha256 \
+              RustMess-x86_64.AppImage RustMess-x86_64.AppImage.sha256 \
+              --verify-tag --title "RustMess $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              rustmess.exe rustmess.exe.sha256 \
+              RustMess-x86_64.AppImage RustMess-x86_64.AppImage.sha256 \
+              --verify-tag --title "RustMess $GITHUB_REF_NAME" --generate-notes
+          fi
