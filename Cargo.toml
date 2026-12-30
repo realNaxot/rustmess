@@ -10,6 +10,7 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 base64 = "0.22"
 chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
 futures = "0.3.34"
 gpui-kit = "1.2.0"
 rand = "0.10"

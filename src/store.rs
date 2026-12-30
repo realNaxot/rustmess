@@ -110,6 +110,17 @@ impl Store {
         self.me
     }
 
+    pub fn contact_name(&self, thread: i64, actor: i64) -> Option<SharedString> {
+        if actor == self.me {
+            return Some("You".into());
+        }
+        self.threads
+            .get(&thread)
+            .and_then(|t| t.members.get(&actor))
+            .and_then(|p| p.nickname.clone())
+            .or_else(|| self.contacts.get(&actor).map(|c| c.name.clone()))
+    }
+
     pub fn apply(&mut self, calls: &[Call]) {
         for call in calls {
             self.apply_one(call);

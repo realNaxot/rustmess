@@ -20,7 +20,25 @@ use gpui_kit::{
 
 assets::icon_assets!(
     ExtraIcons,
-    [Check, CheckCheck, FaceSlightlySmilingPlus, LogOut, Moon, Paperclip, SendHorizontal, Sun]
+    [
+        Check,
+        CheckCheck,
+        FaceSlightlySmilingPlus,
+        File,
+        Image,
+        LogOut,
+        Mic,
+        Moon,
+        Paperclip,
+        Plus,
+        SendHorizontal,
+        Square,
+        Sun,
+        Trash,
+        Video,
+        Volume,
+        X,
+    ]
 );
 
 struct Icons;

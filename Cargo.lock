@@ -6971,6 +6971,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20",
  "chrono",
+ "flate2",
  "futures",
  "gpui-kit",
  "rand 0.10.5",

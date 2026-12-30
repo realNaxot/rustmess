@@ -18,6 +18,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{ContextMenuExt, PopupMenuItem},
         scroll::ScrollableElement,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -105,6 +106,14 @@ impl ThemePreference {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmojiTarget {
+    Reaction { thread: i64, message_id: String, own: bool },
+    Composer,
+}
+
+const EMOJI_COLS: usize = 8;
+
 pub struct RustMess {
     agent: Agent,
     store: Store,
@@ -121,6 +130,10 @@ pub struct RustMess {
     offline: Option<SharedString>,
     theme_pref: ThemePreference,
     reacting_to: Option<(i64, String)>,
+    emoji_picker: Option<EmojiTarget>,
+    emoji_category: emoji::Category,
+    emoji_search: Entity<InputState>,
+    emoji_scroll: UniformListScrollHandle,
 
     chats: Vec<Chat>,
     visible: Vec<usize>,
@@ -140,6 +153,7 @@ impl RustMess {
         let theme_pref = ThemePreference::load();
         theme_pref.apply(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let emoji_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis…"));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -150,6 +164,11 @@ impl RustMess {
             cx.subscribe_in(&search, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refilter(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&emoji_search, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
@@ -208,6 +227,10 @@ impl RustMess {
             offline: None,
             theme_pref,
             reacting_to: None,
+            emoji_picker: None,
+            emoji_category: emoji::Category::Smileys,
+            emoji_search,
+            emoji_scroll: UniformListScrollHandle::new(),
             chats: Vec::new(),
             visible: Vec::new(),
             chat_scroll: UniformListScrollHandle::new(),
@@ -648,6 +671,182 @@ impl RustMess {
         self.threads[&thread].list.scroll_to_end();
     }
 
+    fn open_full_emoji_picker(
+        &mut self,
+        target: EmojiTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.emoji_picker.as_ref() == Some(&target) {
+            self.emoji_picker = None;
+            cx.notify();
+            return;
+        }
+        let prev = self.reacting_to.take();
+        if let Some((thread_id, msg_id)) = prev
+            && let Some(t) = self.threads.get_mut(&thread_id)
+            && let Some(ix) = t.messages.iter().position(|m| m.id == msg_id)
+        {
+            t.list.remeasure_items(ix..ix + 1);
+        }
+        self.emoji_picker = Some(target);
+        self.emoji_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn pick_emoji(&mut self, glyph: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.emoji_picker.take() else { return };
+        match target {
+            EmojiTarget::Reaction { thread, message_id, own } => {
+                self.react(thread, message_id, own, glyph, cx);
+            }
+            EmojiTarget::Composer => {
+                let current = self.composer.read(cx).value();
+                let updated = format!("{current}{glyph}");
+                self.composer.update(cx, |composer, cx| {
+                    composer.set_value(updated, window, cx);
+                    composer.focus(window, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_full_emoji_picker(&self, target: &EmojiTarget, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let query = self.emoji_search.read(cx).value();
+        let filtering = !query.trim().is_empty();
+        let results = emoji::search(&query, (!filtering).then_some(self.emoji_category));
+        let row_count = results.len().div_ceil(EMOJI_COLS);
+        let glyphs: Arc<Vec<String>> =
+            Arc::new(results.into_iter().map(|e| e.glyph.clone()).collect());
+        let active_cat = self.emoji_category;
+        let title = match target {
+            EmojiTarget::Reaction { .. } => "React with an emoji",
+            EmojiTarget::Composer => "Insert emoji",
+        };
+
+        let grid = uniform_list(
+            "emoji-grid",
+            row_count,
+            cx.processor(move |_this, range: Range<usize>, _, cx| {
+                let theme = cx.theme();
+                let hover_bg = theme.secondary;
+                range
+                    .map(|row_ix| {
+                        let start = row_ix * EMOJI_COLS;
+                        let end = (start + EMOJI_COLS).min(glyphs.len());
+                        div()
+                            .h(px(34.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(glyphs[start..end].iter().enumerate().map(|(col, glyph)| {
+                                let glyph_owned = glyph.clone();
+                                div()
+                                    .id(("ep", row_ix * EMOJI_COLS + col))
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(move |el| el.bg(hover_bg))
+                                    .child(render_emoji(glyph, 22.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_emoji(&glyph_owned, window, cx);
+                                    }))
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.emoji_scroll)
+        .size_full();
+
+        div()
+            .w(px(312.))
+            .h(px(340.))
+            .flex()
+            .flex_col()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_lg()
+            .child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        Button::new("close-emoji-picker")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X).xsmall())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emoji_picker = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .child(Input::new(&self.emoji_search).prefix(Icon::new(IconName::Search).small())),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(emoji::Category::ALL.iter().enumerate().map(|(ci, &cat)| {
+                        let selected = !filtering && active_cat == cat;
+                        let bg: Hsla = if selected { theme.secondary } else { gpui_kit::transparent_black() };
+                        div()
+                            .id(("ecat", ci))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(bg)
+                            .cursor_pointer()
+                            .tooltip(move |w, cx| Tooltip::new(cat.label()).build(w, cx))
+                            .child(render_emoji(cat.icon_emoji(), 18.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.emoji_category = cat;
+                                this.emoji_search.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.emoji_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .py_1()
+                    .child(grid)
+                    .vertical_scrollbar(&self.emoji_scroll),
+            )
+    }
+
     fn toggle_reaction_picker(&mut self, thread_id: i64, message_id: String, cx: &mut Context<Self>) {
         let prev = self.reacting_to.take();
         let next = if prev.as_ref() == Some(&(thread_id, message_id.clone())) {
@@ -900,6 +1099,7 @@ impl RustMess {
                 .text_color(cx.theme().muted_foreground)
                 .child("Pick a chat");
         };
+        let emoji_overlay = self.emoji_picker.clone().map(|target| self.render_full_emoji_picker(&target, cx));
         let theme = cx.theme();
         let id = chat.id;
         let is_group = chat.is_group;
@@ -921,6 +1121,7 @@ impl RustMess {
                 let picker_open = reacting_id.as_deref() == Some(thread.messages[ix].id.as_str());
                 render_message(
                     id,
+                    &this.store,
                     &thread.messages,
                     ix,
                     is_group,
@@ -1011,7 +1212,10 @@ impl RustMess {
                 .min_h_0()
                 .pb_3()
                 .child(messages)
-                .vertical_scrollbar(&thread.list),
+                .vertical_scrollbar(&thread.list)
+                .children(emoji_overlay.map(|overlay| {
+                    div().absolute().right_3().bottom_2().child(overlay)
+                })),
         )
         .child(
             div()
@@ -1028,6 +1232,16 @@ impl RustMess {
                         .flex()
                         .items_end()
                         .gap_2()
+                        .child(
+                            Button::new("composer-emoji")
+                                .ghost()
+                                .icon(Icon::new(IconName::FaceSlightlySmilingPlus))
+                                .tooltip("Emoji")
+                                .disabled(!can_write)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_full_emoji_picker(EmojiTarget::Composer, window, cx);
+                                })),
+                        )
                         .child(
                             div().flex_1().min_w_0().child(
                                 Textarea::new(&self.composer).disabled(!can_write),
@@ -1108,6 +1322,7 @@ fn render_emoji(glyph: &str, size_px: f32) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn render_message(
     thread_id: i64,
+    store: &Store,
     messages: &[Message],
     ix: usize,
     is_group: bool,
@@ -1162,20 +1377,24 @@ fn render_message(
     let muted: Hsla = if own { rgb(0xffffff).into() } else { theme.muted_foreground };
     let msg_id = message.id.clone();
 
-    // Group reactions by normalized emoji, preserving insertion order.
-    let mut grouped: Vec<(String, String, usize, bool)> = Vec::new();
+    // Group reactions by normalized emoji, keeping actor names for hover tooltips.
+    let mut grouped: Vec<(String, String, Vec<SharedString>, bool)> = Vec::new();
     for (&actor, raw) in &message.reactions {
         let norm = emoji::normalize(raw);
         if norm.is_empty() {
             continue;
         }
+        let who: SharedString = store
+            .contact_name(thread_id, actor)
+            .unwrap_or_else(|| "Someone".into());
         if let Some(entry) = grouped.iter_mut().find(|(k, _, _, _)| *k == norm) {
-            entry.2 += 1;
+            entry.2.push(who);
             entry.3 |= actor == me;
         } else {
-            grouped.push((norm, raw.clone(), 1, actor == me));
+            grouped.push((norm, raw.clone(), vec![who], actor == me));
         }
     }
+    let my_reaction = message.reactions.get(&me).map(|r| emoji::normalize(r));
 
     let bubble = div()
         .id(SharedString::from(message.id.clone()))
@@ -1292,9 +1511,15 @@ fn render_message(
             .flex_wrap()
             .gap_1()
             .when(own, |row| row.justify_end())
-            .children(grouped.into_iter().enumerate().map(|(pi, (_, glyph, count, mine))| {
+            .children(grouped.into_iter().enumerate().map(|(pi, (_, glyph, names, mine))| {
                 let id_for_pill = msg_id.clone();
                 let glyph_for_click = glyph.clone();
+                let count = names.len();
+                let tooltip_text = names
+                    .iter()
+                    .map(SharedString::as_ref)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let bg: Hsla = if mine {
                     rgba(0x0866ff2e).into()
                 } else {
@@ -1314,6 +1539,7 @@ fn render_message(
                     .bg(bg)
                     .text_xs()
                     .text_color(theme.foreground)
+                    .tooltip(move |w, cx| Tooltip::new(tooltip_text.clone()).build(w, cx))
                     .when(can_write, |pill| pill.cursor_pointer())
                     .child(render_emoji(&glyph, 16.))
                     .when(count > 1, |pill| pill.child(count.to_string()))
@@ -1326,6 +1552,7 @@ fn render_message(
     });
 
     let picker = picker_open.then(|| {
+        let id_for_more = msg_id.clone();
         div()
             .w_full()
             .pt_1()
@@ -1333,32 +1560,60 @@ fn render_message(
             .when(own, |row| row.justify_end())
             .child(
                 div()
-                    .max_w(px(336.))
-                    .p_1p5()
+                    .px_1p5()
+                    .py_1()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_1()
-                    .rounded_lg()
+                    .rounded_full()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
                     .shadow_md()
-                    .children(emoji::PICKER_REACTIONS.iter().enumerate().map(|(ei, &glyph)| {
+                    .children(emoji::QUICK_REACTIONS.iter().enumerate().map(|(ei, &glyph)| {
                         let id_for_pick = msg_id.clone();
+                        let active = my_reaction.as_deref() == Some(emoji::normalize(glyph).as_str());
+                        let bg: Hsla = if active { rgba(0x0866ff2e).into() } else { gpui_kit::transparent_black() };
                         div()
                             .id(SharedString::from(format!("pick-{msg_id}-{ei}")))
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(bg)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.secondary))
+                            .child(render_emoji(glyph, 22.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.react(thread_id, id_for_pick.clone(), own, glyph, cx);
+                            }))
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pick-more-{msg_id}")))
                             .size(px(30.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_md()
+                            .rounded_full()
+                            .bg(theme.secondary)
                             .cursor_pointer()
-                            .hover(|el| el.bg(theme.secondary))
-                            .child(render_emoji(glyph, 20.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.react(thread_id, id_for_pick.clone(), own, glyph, cx);
-                            }))
-                    })),
+                            .tooltip(|w, cx| Tooltip::new("More emojis").build(w, cx))
+                            .hover(|el| el.bg(theme.border))
+                            .child(Icon::new(IconName::Plus).small())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_full_emoji_picker(
+                                    EmojiTarget::Reaction {
+                                        thread: thread_id,
+                                        message_id: id_for_more.clone(),
+                                        own,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
     });
 
