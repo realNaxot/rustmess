@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::{
@@ -16,6 +16,8 @@ use crate::{
 
 const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 const MAC_LEN: usize = 10;
+const SIDECAR_CHUNK_SIZE: usize = 64 * 1024;
+const AES_BLOCK_SIZE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -73,6 +75,7 @@ pub struct PendingMedia {
     pub height: u32,
     pub duration_ms: u32,
     pub waveform: Vec<u8>,
+    pub thumbnail: Option<(Vec<u8>, u32, u32)>,
 }
 
 impl PendingMedia {
@@ -97,15 +100,24 @@ impl PendingMedia {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_owned());
         let (kind, mime) = detect_type(&filename);
-        let (width, height) = if kind == MediaKind::Image {
-            image::ImageReader::new(std::io::Cursor::new(&data))
+        let (mut width, mut height, mut duration_ms, mut thumbnail) = (0, 0, 0, None);
+        if kind == MediaKind::Image {
+            if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(&data))
                 .with_guessed_format()
-                .ok()
-                .and_then(|r| r.into_dimensions().ok())
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
+                .map_err(anyhow::Error::from)
+                .and_then(|r| Ok(r.into_dimensions()?))
+            {
+                width = w;
+                height = h;
+            }
+        } else if kind == MediaKind::Video {
+            if let Some((w, h, dur_ms)) = probe_video(path) {
+                width = w;
+                height = h;
+                duration_ms = dur_ms;
+            }
+            thumbnail = Some(extract_video_thumbnail(path).unwrap_or_else(fallback_video_thumbnail));
+        }
         Ok(Self {
             kind,
             data,
@@ -113,10 +125,84 @@ impl PendingMedia {
             mime: mime.to_owned(),
             width,
             height,
-            duration_ms: 0,
+            duration_ms,
             waveform: Vec::new(),
+            thumbnail,
         })
     }
+}
+
+fn probe_video(path: &Path) -> Option<(u32, u32, u32)> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (mut w, mut h, mut dur_ms) = (0u32, 0u32, 0u32);
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("width=") {
+            w = val.trim().parse().unwrap_or(w);
+        } else if let Some(val) = line.strip_prefix("height=") {
+            h = val.trim().parse().unwrap_or(h);
+        } else if let Some(val) = line.strip_prefix("duration=")
+            && let Ok(secs) = val.trim().parse::<f64>()
+            && secs.is_finite()
+            && secs > 0.0
+        {
+            dur_ms = (secs * 1000.0).round() as u32;
+        }
+    }
+    Some((w, h, dur_ms))
+}
+
+fn extract_video_thumbnail(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='if(gt(iw,ih),min(640,iw),-2)':'if(gt(iw,ih),-2,min(640,ih))'",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&output.stdout))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some((output.stdout, w, h))
+}
+
+pub fn fallback_video_thumbnail() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (320u32, 180u32);
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([24, 24, 28]));
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 75);
+    enc.encode_image(&img).ok();
+    (out, w, h)
 }
 
 pub fn detect_type(filename: &str) -> (MediaKind, &'static str) {
@@ -150,6 +236,36 @@ pub struct EncryptedMedia {
     pub file_sha256: [u8; 32],
     pub file_enc_sha256: [u8; 32],
     pub ciphertext: Vec<u8>,
+    pub streaming_sidecar: Vec<u8>,
+}
+
+pub fn make_streaming_sidecar(iv: &[u8; 16], mac_key: &[u8], encrypted: &[u8]) -> Vec<u8> {
+    let mut sidecar = Vec::new();
+    let mut buf = Vec::with_capacity(SIDECAR_CHUNK_SIZE + AES_BLOCK_SIZE);
+    buf.extend_from_slice(iv);
+    let mut offset = 0;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
+    loop {
+        let need = (SIDECAR_CHUNK_SIZE + AES_BLOCK_SIZE).saturating_sub(buf.len());
+        let end = (offset + need).min(encrypted.len());
+        let read = end - offset;
+        if read == 0 && !sidecar.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&encrypted[offset..end]);
+        offset = end;
+        let tag = hmac::sign(&key, &buf);
+        sidecar.extend_from_slice(&tag.as_ref()[..MAC_LEN]);
+        if offset >= encrypted.len() {
+            break;
+        }
+        if buf.len() > SIDECAR_CHUNK_SIZE {
+            buf.drain(..SIDECAR_CHUNK_SIZE);
+        } else {
+            break;
+        }
+    }
+    sidecar
 }
 
 pub fn encrypt_e2ee_media(plaintext: &[u8], kind: MediaKind) -> Result<EncryptedMedia> {
@@ -182,7 +298,19 @@ pub fn encrypt_e2ee_media(plaintext: &[u8], kind: MediaKind) -> Result<Encrypted
         .try_into()
         .unwrap();
 
-    Ok(EncryptedMedia { media_key, file_sha256, file_enc_sha256, ciphertext })
+    let streaming_sidecar = if kind == MediaKind::Video {
+        make_streaming_sidecar(iv, mac_key, &ciphertext)
+    } else {
+        Vec::new()
+    };
+
+    Ok(EncryptedMedia {
+        media_key,
+        file_sha256,
+        file_enc_sha256,
+        ciphertext,
+        streaming_sidecar,
+    })
 }
 
 pub fn upload_mercury(
@@ -193,14 +321,42 @@ pub fn upload_mercury(
     thread: i64,
     media: &PendingMedia,
 ) -> Result<i64> {
+    let first = upload_mercury_once(agent, session, tokens, user, thread, media);
+    if first.is_ok() {
+        return first;
+    }
+    let err = first.unwrap_err();
+    let msg = format!("{err:#}");
+    let should_retry = msg.contains("unknown upload answer")
+        || msg.contains("1357001")
+        || msg.contains("1357004")
+        || msg.contains("HTTP 4")
+        || msg.contains("no metadata");
+    if !should_retry {
+        return Err(err);
+    }
+    let Ok(Ok(boot)) = messenger::load_page(agent, session) else {
+        return Err(err);
+    };
+    upload_mercury_once(agent, session, &boot.tokens, user, thread, media)
+}
+
+fn upload_mercury_once(
+    agent: &Agent,
+    session: &Session,
+    tokens: &Tokens,
+    user: i64,
+    thread: i64,
+    media: &PendingMedia,
+) -> Result<i64> {
     let boundary = format!("----RustMessBoundary{:016x}", rand::random::<u64>());
     let body = build_mercury_multipart(&boundary, media);
     let url = format!(
-        "https://www.facebook.com/ajax/mercury/upload.php?__user={user}&__a=1&fb_dtsg={}&lsd={}",
+        "https://www.facebook.com/ajax/mercury/upload.php?av={user}&__user={user}&__a=1&fb_dtsg={}&lsd={}",
         percent(&tokens.dtsg),
         percent(&tokens.lsd)
     );
-    let text = agent
+    let mut response = agent
         .post(&url)
         .header("Cookie", &session.cookies)
         .header("User-Agent", &session.user_agent)
@@ -211,12 +367,19 @@ pub fn upload_mercury(
         .header("Sec-Fetch-Dest", "empty")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Site", "same-origin")
+        .header("X-FB-LSD", &tokens.lsd)
         .send(&body)
-        .context("Could not upload file to Facebook")?
+        .context("Could not upload file to Facebook")?;
+    let status = response.status().as_u16();
+    let text = response
         .body_mut()
         .with_config()
         .limit(10 * 1024 * 1024)
         .read_to_string()?;
+    if !(200..300).contains(&status) {
+        let snippet: String = text.chars().take(200).collect();
+        bail!("Facebook upload failed (HTTP {status}): {snippet}");
+    }
     parse_mercury_response(&text)
 }
 
@@ -308,6 +471,11 @@ mod tests {
         let original = b"hello encrypted photo bytes!";
         for kind in [MediaKind::Image, MediaKind::Video, MediaKind::Voice, MediaKind::File] {
             let enc = encrypt_e2ee_media(original, kind).unwrap();
+            if kind == MediaKind::Video {
+                assert_eq!(enc.streaming_sidecar.len(), MAC_LEN);
+            } else {
+                assert!(enc.streaming_sidecar.is_empty());
+            }
             let dec = crate::images::decrypt_with_info(
                 enc.ciphertext,
                 &enc.media_key,
@@ -316,6 +484,19 @@ mod tests {
             .unwrap();
             assert_eq!(dec, original);
         }
+    }
+
+    #[test]
+    fn generates_streaming_sidecar_and_fallback_thumbnail() {
+        let iv = [1u8; 16];
+        let mac_key = [2u8; 32];
+        assert_eq!(make_streaming_sidecar(&iv, &mac_key, &vec![3u8; 1024]).len(), 10);
+        // 150 KiB -> 3 chunks (0..64K+16, 64K..128K+16, 128K..150K) = 30 bytes
+        assert_eq!(make_streaming_sidecar(&iv, &mac_key, &vec![3u8; 150 * 1024]).len(), 30);
+
+        let (jpeg, w, h) = fallback_video_thumbnail();
+        assert_eq!((w, h), (320, 180));
+        assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
     }
 
     #[test]
@@ -341,6 +522,7 @@ mod tests {
             height: 0,
             duration_ms: 2000,
             waveform: vec![0, 128, 255],
+            thumbnail: None,
         };
         let body = String::from_utf8_lossy(&build_mercury_multipart("BOUND", &media)).into_owned();
         assert!(body.contains("name=\"voice_clip\"\r\n\r\ntrue"));

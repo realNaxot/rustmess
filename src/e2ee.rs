@@ -449,6 +449,7 @@ fn media_application(
     enc: &EncryptedMedia,
     direct_path: &str,
     object_id: &str,
+    thumb_upload: Option<(&EncryptedMedia, &str, &str, u32, u32)>,
     now_secs: i64,
     franking_key: &[u8; 32],
 ) -> Vec<u8> {
@@ -460,14 +461,29 @@ fn media_application(
     varint_field(&mut integral, 5, now_secs as u64);
 
     let mut thumb = Vec::new();
-    let (tw, th) = if media.width > 0 && media.height > 0 {
-        let scale = (400.0 / media.width.max(media.height) as f32).min(1.0);
-        (((media.width as f32 * scale).round() as u32).max(1), ((media.height as f32 * scale).round() as u32).max(1))
+    if let Some((t_enc, t_path, t_obj, tw, th)) = thumb_upload {
+        let mut dl = Vec::new();
+        bytes_field(&mut dl, 1, &t_enc.file_sha256);
+        bytes_field(&mut dl, 2, &t_enc.file_enc_sha256);
+        bytes_field(&mut dl, 3, t_path.as_bytes());
+        bytes_field(&mut dl, 4, &t_enc.media_key);
+        varint_field(&mut dl, 5, now_secs as u64);
+        if !t_obj.is_empty() {
+            bytes_field(&mut dl, 6, t_obj.as_bytes());
+        }
+        bytes_field(&mut thumb, 2, &dl);
+        varint_field(&mut thumb, 3, tw.into());
+        varint_field(&mut thumb, 4, th.into());
     } else {
-        (400, 400)
-    };
-    varint_field(&mut thumb, 3, tw.into());
-    varint_field(&mut thumb, 4, th.into());
+        let (tw, th) = if media.width > 0 && media.height > 0 {
+            let scale = (400.0 / media.width.max(media.height) as f32).min(1.0);
+            (((media.width as f32 * scale).round() as u32).max(1), ((media.height as f32 * scale).round() as u32).max(1))
+        } else {
+            (400, 400)
+        };
+        varint_field(&mut thumb, 3, tw.into());
+        varint_field(&mut thumb, 4, th.into());
+    }
 
     let mut ancillary = Vec::new();
     if media.kind != MediaKind::Video {
@@ -512,12 +528,17 @@ fn media_application(
             if !caption.trim().is_empty() {
                 bytes_field(&mut vid_anc, 2, &nest(&[1], caption.as_bytes()));
             }
+            varint_field(&mut vid_anc, 3, 0); // gifPlayback = false
             if media.height > 0 {
                 varint_field(&mut vid_anc, 4, media.height.into());
             }
             if media.width > 0 {
                 varint_field(&mut vid_anc, 5, media.width.into());
             }
+            if !enc.streaming_sidecar.is_empty() {
+                bytes_field(&mut vid_anc, 6, &enc.streaming_sidecar);
+            }
+            varint_field(&mut vid_anc, 9, 0); // isHd = false
             let mut transport = nest(&[1, 1], &wa_media);
             bytes_field(&mut transport, 2, &vid_anc);
             let mut sub = Vec::new();
@@ -953,7 +974,11 @@ fn run(
                 outbox
                     .unbounded_send(match &result {
                         Ok(()) => Event::Sent(otid),
-                        Err(error) => Event::SendFailed { otid, message: error.to_string() },
+                        Err(error) => {
+                            let msg = format!("{error:#}");
+                            eprintln!("e2ee send error (otid={otid}): {msg}");
+                            Event::SendFailed { otid, message: msg }
+                        }
                     })
                     .ok();
                 result.err()
@@ -1000,32 +1025,41 @@ fn deliver(
     send_payload(device, agent, chat, devices, &people[0], message)
 }
 
-fn upload_e2ee_media(
+fn upload_e2ee_blob(
     agent: &Agent,
     chat: &mut Chat,
     session: &Session,
-    media: &PendingMedia,
+    plaintext: &[u8],
+    kind: MediaKind,
 ) -> Result<(EncryptedMedia, String, String)> {
-    let enc = media::encrypt_e2ee_media(&media.data, media.kind)?;
+    let enc = media::encrypt_e2ee_media(plaintext, kind)?;
     let (host, auth) = chat.media_conn()?;
     let token = URL_SAFE.encode(enc.file_enc_sha256);
     let url = format!(
-        "https://{host}/wa-msgr/mms/{}/{}?auth={}&token={}",
-        media.kind.mms_type(),
-        percent(&token),
+        "https://{host}/wa-msgr/mms/{}/{token}?auth={}&token={}",
+        kind.mms_type(),
         percent(&auth),
         percent(&token)
     );
-    let answer: Value = agent
+    let mut response = agent
         .post(&url)
         .header("Origin", "https://www.facebook.com")
         .header("Referer", "https://www.facebook.com/")
         .header("User-Agent", &session.user_agent)
         .send(&enc.ciphertext)
-        .context("Could not upload encrypted attachment")?
+        .context("Could not upload encrypted attachment")?;
+    let status = response.status().as_u16();
+    let text = response
         .body_mut()
-        .read_json()
-        .context("Unknown answer from encrypted media server")?;
+        .with_config()
+        .limit(2 * 1024 * 1024)
+        .read_to_string()?;
+    if !(200..300).contains(&status) {
+        let snippet: String = text.chars().take(200).collect();
+        bail!("Encrypted media upload failed (HTTP {status}): {snippet}");
+    }
+    let answer: Value =
+        serde_json::from_str(&text).context("Unknown answer from encrypted media server")?;
     let direct_path = answer["direct_path"]
         .as_str()
         .context("Encrypted media upload returned no path")?
@@ -1106,7 +1140,19 @@ fn send_payload(
         }
         Payload::Media { media, caption } => {
             let (enc, direct_path, object_id) =
-                upload_e2ee_media(agent, chat, &message.session, media)?;
+                upload_e2ee_blob(agent, chat, &message.session, &media.data, media.kind)?;
+            let thumb_uploaded = if media.kind == MediaKind::Video
+                && let Some((thumb_bytes, tw, th)) = &media.thumbnail
+            {
+                upload_e2ee_blob(agent, chat, &message.session, thumb_bytes, MediaKind::Image)
+                    .ok()
+                    .map(|(t_enc, t_path, t_obj)| (t_enc, t_path, t_obj, *tw, *th))
+            } else {
+                None
+            };
+            let thumb_ref = thumb_uploaded
+                .as_ref()
+                .map(|(e, p, o, w, h)| (e, p.as_str(), o.as_str(), *w, *h));
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1118,6 +1164,7 @@ fn send_payload(
                     &enc,
                     &direct_path,
                     &object_id,
+                    thumb_ref,
                     now_secs,
                     &franking_key,
                 ),
@@ -1637,15 +1684,38 @@ mod tests {
                 height: 200,
                 duration_ms: 3000,
                 waveform: vec![10, 20, 30],
+                thumbnail: (kind == MediaKind::Video).then(media::fallback_video_thumbnail),
             };
             let enc = media::encrypt_e2ee_media(&m.data, kind).unwrap();
-            let app = media_application(&m, "cap", &enc, "/v/t62.1234", "obj1", 1_700_000_000, &[1; 32]);
+            let thumb_enc = m
+                .thumbnail
+                .as_ref()
+                .map(|(bytes, tw, th)| {
+                    (media::encrypt_e2ee_media(bytes, MediaKind::Image).unwrap(), *tw, *th)
+                });
+            let thumb_ref = thumb_enc
+                .as_ref()
+                .map(|(e, tw, th)| (e, "/v/t62.thumb", "thumb1", *tw, *th));
+            let app = media_application(
+                &m,
+                "cap",
+                &enc,
+                "/v/t62.1234",
+                "obj1",
+                thumb_ref,
+                1_700_000_000,
+                &[1; 32],
+            );
             let backup = [nest(&[1, 1], b"42"), nest(&[2], &app)].concat();
             let parsed = crate::backup::top_level(&backup, &links).unwrap();
             assert_eq!(parsed.sender_id, 42);
             assert_eq!(parsed.attachments.len(), 1);
             assert_eq!(parsed.attachments[0].kind, expected_kind);
             assert!(parsed.attachments[0].url.is_some());
+            if kind == MediaKind::Video {
+                assert!(at(&app, &[1, 4, 2, 1, 1, 1, 9, 1, 1, 2, 6]).is_some());
+                assert!(at(&app, &[1, 4, 2, 1, 1, 1, 9, 1, 1, 1, 1, 2, 3, 2]).is_some());
+            }
             if kind == MediaKind::File {
                 assert_eq!(parsed.attachments[0].filename.as_deref(), Some("doc.pdf"));
             }

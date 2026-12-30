@@ -4,6 +4,15 @@ All notable changes to RustMess are documented here. Each GitHub Release publish
 the matching section along with a Linux AppImage (`RustMess-x86_64.AppImage`),
 a Windows executable (`rustmess.exe`), and SHA-256 checksums for both.
 
+## v0.3.1
+
+### Fixed
+- **E2EE video sending:** added the required `streaming_sidecar` (64 KiB + 16-byte overlapping HMAC-SHA256 chunks) to `VideoTransport`, probed real video dimensions/duration via `ffprobe`, extracted & uploaded a first-frame JPEG `DownloadableThumbnail` via `ffmpeg` (with a valid JPEG fallback), and set `gifPlayback = 0` / `isHd = 0`.
+- **E2EE `rupload` URL & error handling:** kept the upload `token` un-percent-encoded in the `/wa-msgr/mms/<type>/<token>` path segment and checked HTTP status codes before parsing JSON.
+- **Regular-chat Mercury upload:** added `av=<user>` query param and `X-FB-LSD` header, checked HTTP status codes, and added a one-shot token refresh retry via `messenger::load_page`.
+- **Send error visibility:** logged send/upload errors to stderr and always surfaced `Event::SendFailed` errors in the UI even when no matching local draft exists.
+- **Distrobox & warnings:** added `ffmpeg-free` to `distrobox.ini` and cleared the 3 remaining `dead_code` warnings (`EmojiEntry::path`, `ENCRYPTED`, `encrypted_url`).
+
 ## v0.3.0
 
 ### Added

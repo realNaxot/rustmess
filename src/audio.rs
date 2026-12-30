@@ -109,6 +109,7 @@ pub fn encode_voice(samples: Vec<f32>, sample_rate: u32) -> PendingMedia {
         height: 0,
         duration_ms,
         waveform,
+        thumbnail: None,
     }
 }
 

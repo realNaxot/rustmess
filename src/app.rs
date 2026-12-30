@@ -466,10 +466,11 @@ impl RustMess {
                 self.refresh(cx);
             }
             Event::SendFailed { otid, message } => {
+                eprintln!("send failed (otid={otid}): {message}");
                 if let Some((thread, text)) = self.store.take_local(otid) {
                     self.restore_draft(thread, &text, window, cx);
-                    self.error = Some(message.into());
                 }
+                self.error = Some(message.into());
                 self.refresh(cx);
             }
             Event::PeerRead { peer, at_ms } => {
@@ -887,6 +888,7 @@ impl RustMess {
                             });
                         }
                         Err(err) => {
+                            eprintln!("media upload failed: {err:#}");
                             this.store.take_local(otid);
                             this.error = Some(format!("{err:#}").into());
                         }
@@ -964,8 +966,9 @@ impl RustMess {
         let filtering = !query.trim().is_empty();
         let results = emoji::search(&query, (!filtering).then_some(self.emoji_category));
         let row_count = results.len().div_ceil(EMOJI_COLS);
-        let glyphs: Arc<Vec<String>> =
-            Arc::new(results.into_iter().map(|e| e.glyph.clone()).collect());
+        let items: Arc<Vec<(String, String)>> = Arc::new(
+            results.into_iter().map(|e| (e.glyph.clone(), e.path.clone())).collect(),
+        );
         let active_cat = self.emoji_category;
         let title = match target {
             EmojiTarget::Reaction { .. } => "React with an emoji",
@@ -981,14 +984,14 @@ impl RustMess {
                 range
                     .map(|row_ix| {
                         let start = row_ix * EMOJI_COLS;
-                        let end = (start + EMOJI_COLS).min(glyphs.len());
+                        let end = (start + EMOJI_COLS).min(items.len());
                         div()
                             .h(px(34.))
                             .w_full()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .children(glyphs[start..end].iter().enumerate().map(|(col, glyph)| {
+                            .children(items[start..end].iter().enumerate().map(|(col, (glyph, path))| {
                                 let glyph_owned = glyph.clone();
                                 div()
                                     .id(("ep", row_ix * EMOJI_COLS + col))
@@ -999,7 +1002,7 @@ impl RustMess {
                                     .rounded_md()
                                     .cursor_pointer()
                                     .hover(move |el| el.bg(hover_bg))
-                                    .child(render_emoji(glyph, 22.))
+                                    .child(img(SharedString::from(path.clone())).size(px(22.)).object_fit(ObjectFit::Contain))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.pick_emoji(&glyph_owned, window, cx);
                                     }))

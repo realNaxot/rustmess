@@ -11,6 +11,7 @@ use ureq::Agent;
 use crate::backup::derive;
 
 const MAX_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+#[cfg(test)]
 const ENCRYPTED: &str = "e2ee";
 const HOST: &str = ".fbcdn.net";
 const MAC_LEN: usize = 10;
@@ -74,6 +75,7 @@ impl HttpClient for ImageClient {
     }
 }
 
+#[cfg(test)]
 pub fn encrypted_url(path: &str, key: &[u8]) -> Option<String> {
     encrypted_url_with_scheme(ENCRYPTED, path, key)
 }
