@@ -39,6 +39,7 @@ pub enum Event {
     SignedOut(String),
     Sent(i64),
     SendFailed { otid: i64, message: String },
+    PeerRead { peer: i64, at_ms: i64 },
     DeviceRemoved,
 }
 

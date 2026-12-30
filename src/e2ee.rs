@@ -566,6 +566,7 @@ struct Chat {
     id_prefix: String,
     next_id: u32,
     broken: Vec<ProtocolAddress>,
+    read_receipts: Vec<(i64, i64)>,
 }
 
 impl Chat {
@@ -611,6 +612,7 @@ impl Chat {
             id_prefix: format!("{}.{}-", rand::random::<u16>(), rand::random::<u16>()),
             next_id: 0,
             broken: Vec::new(),
+            read_receipts: Vec::new(),
         };
         chat.wait(|node| node.tag == "success")?;
         Ok(chat)
@@ -674,10 +676,26 @@ impl Chat {
         match &*node.tag {
             "message" | "receipt" | "notification" => {
                 if node.tag == "receipt"
-                    && kind.as_deref() == Some("retry")
                     && let Some(from) = node.attrs.get("from").and_then(NodeValue::to_jid)
                 {
-                    self.broken.push(address(&from));
+                    match kind.as_deref() {
+                        Some("retry") => self.broken.push(address(&from)),
+                        Some("read") => {
+                            if let Ok(peer) = from.user.parse::<i64>() {
+                                let at_ms = attr(node, "t")
+                                    .and_then(|t| t.parse::<i64>().ok())
+                                    .map(|secs| secs.saturating_mul(1000))
+                                    .unwrap_or_else(|| {
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_millis() as i64
+                                    });
+                                self.read_receipts.push((peer, at_ms));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 let mut ack = NodeBuilder::new("ack").attr("class", node.tag.as_ref());
                 for (name, source) in [
@@ -781,6 +799,11 @@ fn run(mut device: Device, inbox: mpsc::Receiver<Outgoing>, outbox: UnboundedSen
                 chat.read().and_then(|node| node.map_or(Ok(()), |node| chat.answer(&node))).err()
             }),
         };
+        if let Some(chat) = &mut chat {
+            for (peer, at_ms) in chat.read_receipts.drain(..) {
+                outbox.unbounded_send(Event::PeerRead { peer, at_ms }).ok();
+            }
+        }
         if let Some(error) = error {
             chat = None;
             if error.is::<Removed>() {

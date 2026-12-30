@@ -437,6 +437,10 @@ impl RustMess {
                 }
                 self.refresh(cx);
             }
+            Event::PeerRead { peer, at_ms } => {
+                self.store.mark_peer_read(peer, at_ms);
+                self.refresh(cx);
+            }
             Event::DeviceRemoved => self.outbox = None,
         }
         cx.notify();
@@ -1204,9 +1208,31 @@ fn render_message(
         )
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_1()
                 .text_xs()
                 .text_color(muted)
-                .child(time.format("%H:%M").to_string()),
+                .child(time.format("%H:%M").to_string())
+                .when(own, |footer| {
+                    if message.delivery == Delivery::Sending {
+                        footer.child("· Sending…")
+                    } else if message.is_read {
+                        footer
+                            .child(Icon::new(IconName::CheckCheck).xsmall().text_color(muted))
+                            .child("Seen")
+                    } else if message.is_delivered {
+                        footer
+                            .child(Icon::new(IconName::CheckCheck).xsmall().text_color(muted))
+                            .child("Delivered")
+                    } else if message.delivery == Delivery::Sent {
+                        footer
+                            .child(Icon::new(IconName::Check).xsmall().text_color(muted))
+                            .child("Sent")
+                    } else {
+                        footer
+                    }
+                }),
         );
 
     let copy_text = text.clone();
@@ -1336,12 +1362,34 @@ fn render_message(
             )
     });
 
+    let seen_caption = (!message.seen_by.is_empty()).then(|| {
+        let label = if !is_group {
+            "Seen".to_owned()
+        } else if message.seen_by.len() <= 3 {
+            let names: Vec<&str> = message.seen_by.iter().map(SharedString::as_ref).collect();
+            format!("Seen by {}", names.join(", "))
+        } else {
+            let first: Vec<&str> =
+                message.seen_by.iter().take(3).map(SharedString::as_ref).collect();
+            format!("Seen by {} +{}", first.join(", "), message.seen_by.len() - 3)
+        };
+        div()
+            .w_full()
+            .pt_0p5()
+            .flex()
+            .justify_end()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(label)
+    });
+
     row.children(sender.map(|name| {
         div().px_3().pb_1().text_xs().text_color(theme.muted_foreground).child(name)
     }))
     .child(line)
     .children(pills)
     .children(picker)
+    .children(seen_caption)
     .into_any_element()
 }
 

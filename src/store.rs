@@ -43,6 +43,9 @@ pub struct Message {
     pub reactions: BTreeMap<i64, String>,
     pub quoted: Option<SharedString>,
     pub delivery: Delivery,
+    pub seen_by: Vec<SharedString>,
+    pub is_read: bool,
+    pub is_delivered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +66,13 @@ pub struct Attachment {
 }
 
 #[derive(Default)]
+struct Participant {
+    nickname: Option<SharedString>,
+    read_ms: i64,
+    delivered_ms: i64,
+}
+
+#[derive(Default)]
 struct Thread {
     name: Option<SharedString>,
     picture: Option<SharedString>,
@@ -70,7 +80,7 @@ struct Thread {
     active_ms: i64,
     read_ms: i64,
     preview: Option<SharedString>,
-    members: HashMap<i64, Option<SharedString>>,
+    members: HashMap<i64, Participant>,
     messages: BTreeMap<(i64, String), Message>,
     has_older: bool,
 }
@@ -133,7 +143,20 @@ impl Store {
             }
             "addParticipantIdToGroupThread" => {
                 let thread = self.threads.entry(call.int(0)?).or_default();
-                thread.members.insert(call.int(1)?, text(call, 5));
+                let participant = thread.members.entry(call.int(1)?).or_default();
+                participant.nickname = text(call, 5).or(participant.nickname.take());
+                participant.read_ms = participant.read_ms.max(call.int(2).unwrap_or(0));
+                participant.delivered_ms = participant.delivered_ms.max(call.int(4).unwrap_or(0));
+            }
+            "updateReadReceipt" => {
+                let (read_ms, thread, contact) = (call.int(0)?, call.int(1)?, call.int(2)?);
+                let participant = self.threads.entry(thread).or_default().members.entry(contact).or_default();
+                participant.read_ms = participant.read_ms.max(read_ms);
+            }
+            "updateDeliveryReceipt" => {
+                let (delivered_ms, thread, contact) = (call.int(0)?, call.int(1)?, call.int(2)?);
+                let participant = self.threads.entry(thread).or_default().members.entry(contact).or_default();
+                participant.delivered_ms = participant.delivered_ms.max(delivered_ms);
             }
             "upsertMessage" => self.upsert_message(call)?,
             "deleteMessage" => {
@@ -308,6 +331,20 @@ impl Store {
         }
     }
 
+    pub fn mark_peer_read(&mut self, peer: i64, read_ms: i64) {
+        let me = self.me;
+        for thread in self.threads.values_mut() {
+            if GROUPS.contains(&thread.kind) {
+                continue;
+            }
+            let other = thread.members.keys().copied().find(|member| *member != me);
+            if other == Some(peer) {
+                let participant = thread.members.entry(peer).or_default();
+                participant.read_ms = participant.read_ms.max(read_ms);
+            }
+        }
+    }
+
     pub fn set_reaction(&mut self, thread: i64, message_id: &str, actor: i64, reaction: &str) {
         if let Some(message) = self.message(thread, message_id) {
             if reaction.is_empty() {
@@ -334,7 +371,7 @@ impl Store {
         let other = thread.members.keys().copied().find(|member| *member != self.me);
         let person = (!is_group).then(|| other.unwrap_or(id));
         let contact = person.and_then(|person| self.contacts.get(&person));
-        let nickname = person.and_then(|person| thread.members.get(&person)?.clone());
+        let nickname = person.and_then(|person| thread.members.get(&person)?.nickname.clone());
         let encrypted = ENCRYPTED.contains(&thread.kind);
         Chat {
             id,
@@ -361,17 +398,59 @@ impl Store {
 
     pub fn messages(&self, thread: i64) -> Vec<Message> {
         let Some(row) = self.threads.get(&thread) else { return Vec::new() };
-        row.messages
+        let me = self.me;
+        let max_read = row
+            .members
+            .iter()
+            .filter(|(id, _)| **id != me)
+            .map(|(_, p)| p.read_ms)
+            .max()
+            .unwrap_or(0);
+        let max_delivered = row
+            .members
+            .iter()
+            .filter(|(id, _)| **id != me)
+            .map(|(_, p)| p.delivered_ms)
+            .max()
+            .unwrap_or(0);
+        let mut messages: Vec<Message> = row
+            .messages
             .values()
             .cloned()
             .map(|mut message| {
-                let nickname = row.members.get(&message.sender_id).cloned().flatten();
+                let nickname =
+                    row.members.get(&message.sender_id).and_then(|p| p.nickname.clone());
                 message.sender = nickname.or_else(|| {
                     self.contacts.get(&message.sender_id).map(|contact| contact.name.clone())
                 });
+                let ts = message.timestamp.timestamp_millis();
+                if message.is_sender && !message.is_event {
+                    message.is_read = max_read >= ts && max_read > 0;
+                    message.is_delivered = max_delivered >= ts && max_delivered > 0;
+                }
                 message
             })
-            .collect()
+            .collect();
+
+        for (&contact_id, participant) in &row.members {
+            if contact_id == me || participant.read_ms <= 0 {
+                continue;
+            }
+            if let Some(target) = messages.iter_mut().rev().find(|m| {
+                !m.is_event && m.timestamp.timestamp_millis() <= participant.read_ms
+            }) {
+                let name = participant
+                    .nickname
+                    .clone()
+                    .or_else(|| self.contacts.get(&contact_id).map(|c| c.name.clone()))
+                    .unwrap_or_else(|| "Someone".into());
+                target.seen_by.push(name);
+            }
+        }
+        for message in &mut messages {
+            message.seen_by.sort();
+        }
+        messages
     }
 
     pub fn oldest(&self, thread: i64) -> Option<(i64, String)> {
@@ -509,6 +588,45 @@ mod tests {
         assert_eq!(store.messages(7)[0].reactions.get(&1).map(String::as_str), Some("👍"));
         store.set_reaction(7, "m1", 1, "");
         assert!(store.messages(7)[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn tracks_read_and_delivery_receipts() {
+        let mut store = store();
+        apply(
+            &mut store,
+            vec![
+                message("m1", 100, 1, "1"),
+                message("m2", 200, 1, "2"),
+                call("verifyContactRowExists", &[(0, int(3)), (3, json!("Bob"))]),
+                call(
+                    "addParticipantIdToGroupThread",
+                    &[(0, int(7)), (1, int(2)), (2, int(150)), (4, int(200))],
+                ),
+                call("updateReadReceipt", &[(0, int(250)), (1, int(7)), (2, int(3))]),
+                call("updateDeliveryReceipt", &[(0, int(220)), (1, int(7)), (2, int(3))]),
+            ],
+        );
+        let msgs = store.messages(7);
+        assert_eq!(msgs[0].seen_by, vec![SharedString::from("Ala")]);
+        assert_eq!(msgs[1].seen_by, vec![SharedString::from("Bob")]);
+        assert!(msgs[0].is_read && msgs[0].is_delivered);
+        assert!(msgs[1].is_read && msgs[1].is_delivered);
+
+        // Encrypted 1-on-1 peer read receipt
+        let mut msg = Message {
+            id: "e1".into(),
+            sender_id: 1,
+            is_sender: true,
+            timestamp: DateTime::from_timestamp_millis(300).unwrap(),
+            ..Default::default()
+        };
+        msg.text = Some("secret".into());
+        store.add_backup(8, vec![msg], false, true);
+        store.mark_peer_read(2, 350);
+        let enc_msgs = store.messages(8);
+        assert_eq!(enc_msgs[0].seen_by, vec![SharedString::from("Ala")]);
+        assert!(enc_msgs[0].is_read);
     }
 
     #[test]
