@@ -92,7 +92,7 @@ pub fn run_window(unlock: bool) -> Result<()> {
         })
         .with_inner_size(LogicalSize::new(980., 760.))
         .build(&event_loop)?;
-    let webview = WebViewBuilder::new()
+    let builder = WebViewBuilder::new()
         .with_incognito(true)
         .with_initialization_script(if unlock {
             KEYS_SCRIPT
@@ -104,8 +104,16 @@ pub fn run_window(unlock: bool) -> Result<()> {
                 proxy.send_event(request.into_body()).ok();
             }
         })
-        .with_url(if unlock { "about:blank" } else { HOME })
-        .build(&window)?;
+        .with_url(if unlock { "about:blank" } else { HOME });
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window.default_vbox().context("No GTK container")?;
+        builder.build_gtk(vbox)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&window)?;
     if let Some(session) = session {
         for (name, value) in session.cookies.split("; ").filter_map(|c| c.split_once('=')) {
             let cookie = Cookie::build((name, value)).domain(".facebook.com").path("/");
