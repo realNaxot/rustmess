@@ -53,15 +53,6 @@ impl MediaKind {
         }
     }
 
-    pub fn scheme(self) -> &'static str {
-        match self {
-            Self::Image => "e2ee",
-            Self::Video => "e2ee-video",
-            Self::Voice => "e2ee-audio",
-            Self::File => "e2ee-file",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Image => "Photo",

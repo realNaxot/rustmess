@@ -4,6 +4,19 @@ All notable changes to RustMess are documented here. Each GitHub Release publish
 the matching section along with a Linux AppImage (`RustMess-x86_64.AppImage`),
 a Windows executable (`rustmess.exe`), and SHA-256 checksums for both.
 
+## v0.3.0
+
+### Added
+- **Full open-source Twemoji catalog (1,900 emojis):** packed all standard Unicode emojis with matching Twemoji SVGs (CC-BY 4.0) into compact gzip bundles (`assets/emojis/catalog.tsv.gz` + `assets/emojis/twemoji.bin.gz`, ~1.18 MB total) with `scripts/pack-emojis.py`.
+- **Messenger-style reaction & emoji picker UX:** compact floating quick-react pill (`❤️ 😂 😮 😢 😠 👍` + `+`), searchable 9-category virtualized emoji picker usable for both reactions and the composer, and hover tooltips showing who reacted on each reaction pill.
+- **Photos, videos, files, and voice messages:** native multi-file attachment picker with pending preview strip, live `cpal` voice recorder with waveform visualization (OGG/Opus via `ffmpeg` when installed, WAV fallback), Mercury uploads (`send_type: 3`) for regular chats, and `media_conn` + `wa-msgr/mms` encrypted uploads with `ImageTransport`, `VideoTransport`, `AudioTransport`, and `DocumentTransport` for E2EE chats.
+- **Decrypt-and-open E2EE attachments:** clicking received encrypted photos, videos, voice messages, or files downloads, decrypts with the right HKDF info string, and opens them locally in your system viewer.
+
+### Security & Changed
+- Sanitized release build paths with `--remap-path-prefix` in CI and local AppImage builds so build-machine paths are not embedded in binaries (old unsanitized `v0.2.0` release removed).
+- Added `alsa-lib-devel` / `libasound2-dev` to `distrobox.ini` and Linux CI.
+- Updated `README.md` credits and added contact link (`naxot.pl`).
+
 ## v0.2.0
 
 ### Added

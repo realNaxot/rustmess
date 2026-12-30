@@ -9,8 +9,9 @@ the numbers come from a release build with a small invented inbox and one chat o
 ### what it does
 
 - **all your chats** in one list, with search, unread dots, read receipts (`Seen` / `Seen by …`), and pictures. new messages arrive over one open connection, without polling.
-- **reactions with open-source emojis.** react to messages (or click any reaction pill to toggle) using 24 embedded [Twemoji](https://github.com/jdecked/twemoji) SVGs (CC-BY 4.0, see [assets/emojis/LICENSE](assets/emojis/LICENSE)). works in both normal and encrypted one-to-one chats.
+- **reactions with open-source emojis.** Messenger-style floating quick-react pill (`❤️ 😂 😮 😢 😠 👍` + `+`) plus a full searchable, 9-category picker with **1,900 embedded [Twemoji](https://github.com/jdecked/twemoji) SVGs** (CC-BY 4.0, see [assets/emojis/LICENSE](assets/emojis/LICENSE)). hover any reaction pill to see who reacted; works for both reactions and the message composer.
 - **dark mode.** follows your system appearance automatically, with a light/dark toggle in the sidebar header saved to `~/.rustmess/theme`.
+- **photos, videos, files, and voice messages.** attach multiple files, record voice messages with a live waveform (OGG/Opus via `ffmpeg` when available, WAV fallback), and click any encrypted photo, video, voice message, or file to decrypt and open it locally. works in both normal and encrypted one-to-one chats.
 - **encrypted chats** open after you enter your Messenger PIN. history, photos, reactions, edits and replies are decrypted on your computer.
 - **writing** in normal chats, and text in encrypted one-to-one chats.
 - **your session stays with you.** you sign in on Facebook's own page, RustMess never sees your password or PIN, and everything it keeps stays on your computer, behind Windows Credential Manager or your Linux Secret Service keyring (GNOME Keyring, KDE `ksecretd`, etc.).
@@ -18,8 +19,6 @@ the numbers come from a release build with a small invented inbox and one chat o
 ### what it doesn't do yet
 
 - encrypted groups
-- sending photos and files
-- videos, voice messages and files from encrypted chats, you only see that they are there
 - sending read receipts in encrypted chats (incoming E2EE `<receipt type="read">` receipts are shown)
 
 ### before you use it
@@ -51,7 +50,7 @@ on **windows**, you need [rust](https://rustup.rs), the visual studio c++ build 
 cargo run --release
 ```
 
-on **linux** (wayland or x11), you need rust, cmake, clang, gtk3, webkit2gtk 4.1, dbus, xkbcommon, xcb, wayland, fontconfig, freetype and a vulkan driver, plus a running Secret Service daemon (`org.freedesktop.secrets`).
+on **linux** (wayland or x11), you need rust, cmake, clang, alsa (`alsa-lib-devel` / `libasound2-dev`), gtk3, webkit2gtk 4.1, dbus, xkbcommon, xcb, wayland, fontconfig, freetype and a vulkan driver, plus a running Secret Service daemon (`org.freedesktop.secrets`). optional: `ffmpeg` for OGG/Opus voice message encoding (falls back to WAV).
 
 with [distrobox](https://distrobox.it), you can recreate the ready-made container from [distrobox.ini](distrobox.ini):
 
@@ -63,7 +62,7 @@ distrobox enter rustmess -- cargo run --release
 on ubuntu/debian, install:
 
 ```bash
-sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libdbus-1-dev \
+sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libdbus-1-dev libasound2-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
   libfontconfig1-dev libfreetype6-dev cmake clang libclang-dev pkg-config
 ```

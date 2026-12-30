@@ -59,7 +59,7 @@ pushes have `request_id: null` and arrive on the stream of their sync database.
 |---|---|---|---|
 | 21 | mark read | `thread_id, last_read_watermark_ts, sync_group` | thread key |
 | 29 | send reaction | `thread_key, timestamp_ms, message_id, actor_id, reaction, reaction_style, sync_group, send_attribution` (empty `reaction` removes) | `["reaction","<message_id>"]` |
-| 46 | send message | `thread_id, otid, source, send_type, sync_group, mark_thread_read, text, initiating_source, skip_url_preview_gen, text_has_links, multitab_env, metadata_dataclass` | thread key |
+| 46 | send message | `thread_id, otid, source, send_type, sync_group, mark_thread_read, text, initiating_source, skip_url_preview_gen, text_has_links, multitab_env, metadata_dataclass` (`send_type: 3` with `attachment_fbids` for media) | thread key |
 | 228 | older messages | `thread_key, direction: 0, reference_timestamp_ms, reference_message_id, sync_group: 1, cursor` | `mrq.<thread>` |
 
 Label 46 was read from the page's code, not observed: no message was sent while recording.
@@ -195,3 +195,21 @@ RustMess does not use it.
   and `decrypt-fail="hide"` on each `<enc>` node.
 - **Read receipts:** incoming `<receipt type="read" from="<peer>@msgr" t="<unix seconds>">`
   stanzas advance that peer's `read_ms` watermark locally for the matching one-to-one thread.
+
+### Media uploads (regular and E2EE)
+
+- **Regular chats (Mercury):** `POST https://www.facebook.com/ajax/mercury/upload.php?__user=...&__a=1&fb_dtsg=...&lsd=...`
+  with `multipart/form-data` containing `farr` (file bytes, filename, content type) and, for voice clips,
+  `voice_clip=true` plus `voice_clip_waveform_data` (`{amplitudes, sampling_freq}`).
+  The response `payload.metadata` (array for images/audio/files, `{"0": ...}` object for videos) returns the
+  attachment ID sent via Lightspeed task label `46` with `send_type: 3` and `attachment_fbids: [id, ...]`.
+- **E2EE chats:**
+  1. Encrypt plaintext with a random 32-byte `media_key` via HKDF-SHA256 (`WhatsApp Image Keys` /
+     `WhatsApp Video Keys` / `WhatsApp Audio Keys` / `WhatsApp Document Keys`), AES-256-CBC PKCS7,
+     and 10-byte HMAC-SHA256 over `iv || ciphertext`.
+  2. Query upload host and token with `iq type="set" xmlns="w:m"` `<media_conn/>`.
+  3. `POST https://<host>/wa-msgr/mms/<image|video|ptt|document>/<b64url(sha256(enc))>?auth=<auth>&token=...`
+     returning `direct_path` and `object_id`.
+  4. Send `<message type="media">` with `<enc v="3" type="pkmsg|msg" mediatype="...">` wrapping
+     `ImageTransport` (`[1, 1, 2]`), `VideoTransport` (`[1, 1, 9]`), `AudioTransport` (`[1, 1, 8]`, `PTT=1`),
+     or `DocumentTransport` (`[1, 1, 7]`).
