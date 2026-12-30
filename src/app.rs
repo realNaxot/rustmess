@@ -292,7 +292,7 @@ impl RustMess {
         cx.spawn(async move |this, cx| {
             if let Err(error) = saved.await {
                 this.update(cx, |this, cx| {
-                    this.error = Some(format!("Could not save to Credential Manager: {error}").into());
+                    this.error = Some(format!("Could not save credentials: {error}").into());
                     cx.notify();
                 })
                 .ok();

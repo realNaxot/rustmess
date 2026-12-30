@@ -107,6 +107,7 @@ impl Device {
     pub fn open(key: [u8; 32], user: i64) -> Result<Self> {
         let folder = std::env::home_dir().context("No user folder")?.join(".rustmess");
         fs::create_dir_all(&folder)?;
+        set_mode(&folder, 0o700)?;
         let lock = File::create(folder.join(format!("{user}.lock")))?;
         ensure!(lock.try_lock().is_ok(), "RustMess is already running in another window.");
         let path = folder.join(format!("{user}.device"));
@@ -151,8 +152,18 @@ impl Device {
     fn save(&self) -> Result<()> {
         let partial = self.path.with_extension("partial");
         fs::write(&partial, seal(&self.key, &self.state)?)?;
+        set_mode(&partial, 0o600)?;
         fs::rename(&partial, &self.path).context("Could not save the device keys")
     }
+}
+
+fn set_mode(_path: &std::path::Path, _mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(_path, fs::Permissions::from_mode(_mode))?;
+    }
+    Ok(())
 }
 
 fn seal(key: &[u8; 32], state: &State) -> Result<Vec<u8>> {
