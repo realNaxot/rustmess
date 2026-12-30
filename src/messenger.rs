@@ -26,6 +26,7 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 
 pub enum Command {
     Send { thread: i64, otid: i64, text: String },
+    React { thread: i64, message_id: String, reaction: String },
     Older { thread: i64, before_ms: i64, before_id: String },
     MarkRead { thread: i64, up_to_ms: i64 },
 }
@@ -186,6 +187,9 @@ impl Worker {
                     Ok(Command::Send { thread, otid, text }) => {
                         (Some(otid), requests.send(thread, otid, &text))
                     }
+                    Ok(Command::React { thread, message_id, reaction }) => {
+                        (None, requests.react(thread, &message_id, &reaction))
+                    }
                     Ok(Command::Older { thread, before_ms, before_id }) => {
                         let cursor = boot.cursors.get(&1).map(String::as_str);
                         (None, requests.older(thread, before_ms, &before_id, cursor))
@@ -345,6 +349,7 @@ fn remember_cursors(calls: &[Call], cursors: &mut HashMap<i64, String>) {
 
 struct Requests {
     app: String,
+    user: i64,
     version: u64,
     stream: u16,
     request: u64,
@@ -356,6 +361,7 @@ impl Requests {
     fn new(boot: &Boot) -> Self {
         Self {
             app: boot.app.clone(),
+            user: boot.user,
             version: boot.version,
             stream: 0,
             request: 1,
@@ -432,6 +438,22 @@ impl Requests {
             "multitab_env": 0,
         });
         self.task("46", thread.to_string(), payload)
+    }
+
+    fn react(&mut self, thread: i64, message_id: &str, reaction: &str) -> (u16, Vec<u8>) {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let payload = json!({
+            "thread_key": thread,
+            "timestamp_ms": now_ms,
+            "message_id": message_id,
+            "actor_id": self.user,
+            "reaction": reaction,
+            "reaction_style": null,
+            "sync_group": 1,
+            "send_attribution": 65537,
+        });
+        let queue = serde_json::to_string(&["reaction", message_id]).unwrap_or_default();
+        self.task("29", queue, payload)
     }
 
     fn older(
@@ -601,5 +623,24 @@ mod tests {
         assert_eq!((task["label"].as_str(), payload["otid"].as_str()), (Some("46"), Some("99")));
         assert_eq!(payload["text"], "zażółć \"x\"");
         assert!(requests.finish(stream) && !requests.finish(stream));
+    }
+
+    #[test]
+    fn builds_a_reaction_request() {
+        let mut requests = Requests::new(&parse_page(PAGE).unwrap());
+        let (_, wire) = requests.react(7, "mid.123", "❤️");
+        let frames = Frame::decode_all(&wire).unwrap();
+        let Frame::Data { body, .. } = &frames[1] else { panic!() };
+        let outer: Value = serde_json::from_slice(body).unwrap();
+        let inner: Value = serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+        let task = &inner["tasks"][0];
+        assert_eq!(task["label"], "29");
+        assert_eq!(task["queue_name"], "[\"reaction\",\"mid.123\"]");
+        let payload: Value = serde_json::from_str(task["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["thread_key"], 7);
+        assert_eq!(payload["actor_id"], 42);
+        assert_eq!(payload["message_id"], "mid.123");
+        assert_eq!(payload["reaction"], "❤️");
+        assert_eq!(payload["sync_group"], 1);
     }
 }

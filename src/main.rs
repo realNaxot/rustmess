@@ -3,6 +3,7 @@
 mod app;
 mod backup;
 mod e2ee;
+mod emoji;
 mod images;
 mod lightspeed;
 mod messenger;
@@ -26,6 +27,9 @@ struct Icons;
 
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = emoji::load(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         match ExtraIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => assets::Assets.load(path),

@@ -308,6 +308,16 @@ impl Store {
         }
     }
 
+    pub fn set_reaction(&mut self, thread: i64, message_id: &str, actor: i64, reaction: &str) {
+        if let Some(message) = self.message(thread, message_id) {
+            if reaction.is_empty() {
+                message.reactions.remove(&actor);
+            } else {
+                message.reactions.insert(actor, reaction.to_owned());
+            }
+        }
+    }
+
     pub fn chats(&self) -> Vec<Chat> {
         let mut chats: Vec<Chat> = self
             .threads
@@ -489,6 +499,16 @@ mod tests {
         store.add_local(7, 77, "ważne".into());
         assert_eq!(store.take_local(77), Some((7, "ważne".into())));
         assert!(store.messages(7).is_empty());
+    }
+
+    #[test]
+    fn sets_and_removes_reactions() {
+        let mut store = store();
+        apply(&mut store, vec![message("m1", 200, 2, "5")]);
+        store.set_reaction(7, "m1", 1, "👍");
+        assert_eq!(store.messages(7)[0].reactions.get(&1).map(String::as_str), Some("👍"));
+        store.set_reaction(7, "m1", 1, "");
+        assert!(store.messages(7)[0].reactions.is_empty());
     }
 
     #[test]

@@ -26,7 +26,8 @@ use ureq::Agent;
 
 use crate::{
     backup::{Backup, Keys},
-    e2ee::{self, Device, Login, Outgoing},
+    e2ee::{self, Device, Login, Outgoing, Payload},
+    emoji,
     messenger::{self, Command, Connection, Event, Tokens},
     session::{self, Session},
     store::{Attachment, Chat, Delivery, Kind, Message, Store},
@@ -119,6 +120,7 @@ pub struct RustMess {
     error: Option<SharedString>,
     offline: Option<SharedString>,
     theme_pref: ThemePreference,
+    reacting_to: Option<(i64, String)>,
 
     chats: Vec<Chat>,
     visible: Vec<usize>,
@@ -205,6 +207,7 @@ impl RustMess {
             error: None,
             offline: None,
             theme_pref,
+            reacting_to: None,
             chats: Vec::new(),
             visible: Vec::new(),
             chat_scroll: UniformListScrollHandle::new(),
@@ -634,11 +637,87 @@ impl RustMess {
             (&self.outbox, &self.session, &self.login, self.store.peer(thread))
         {
             let (session, login) = (session.clone(), login.clone());
-            outbox.send(Outgoing { session, login, peer, otid, text }).ok();
+            outbox.send(Outgoing { session, login, peer, otid, payload: Payload::Text(text) }).ok();
         }
         self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
         self.refresh(cx);
         self.threads[&thread].list.scroll_to_end();
+    }
+
+    fn toggle_reaction_picker(&mut self, thread_id: i64, message_id: String, cx: &mut Context<Self>) {
+        let prev = self.reacting_to.take();
+        let next = if prev.as_ref() == Some(&(thread_id, message_id.clone())) {
+            None
+        } else {
+            Some((thread_id, message_id))
+        };
+        self.reacting_to = next.clone();
+        for target in [prev, next].into_iter().flatten() {
+            if let Some(thread) = self.threads.get_mut(&target.0)
+                && let Some(ix) = thread.messages.iter().position(|m| m.id == target.1)
+            {
+                thread.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        cx.notify();
+    }
+
+    fn react(
+        &mut self,
+        thread: i64,
+        message_id: String,
+        target_from_me: bool,
+        emoji: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == thread).cloned() else { return };
+        if !self.can_write(&chat) {
+            return;
+        }
+        let me = self.store.me();
+        let existing = self
+            .threads
+            .get(&thread)
+            .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
+            .and_then(|m| m.reactions.get(&me))
+            .map(|r| emoji::normalize(r));
+        let chosen = if existing.as_deref() == Some(emoji::normalize(emoji).as_str()) {
+            ""
+        } else {
+            emoji
+        };
+        self.store.set_reaction(thread, &message_id, me, chosen);
+        if !chat.encrypted {
+            self.command(Command::React {
+                thread,
+                message_id: message_id.clone(),
+                reaction: chosen.to_owned(),
+            });
+        } else if let (Some(outbox), Some(session), Some(login), Some(peer)) =
+            (&self.outbox, &self.session, &self.login, self.store.peer(thread))
+        {
+            let otid = messenger::new_id();
+            let (session, login) = (session.clone(), login.clone());
+            let payload = Payload::Reaction {
+                target_id: message_id.clone(),
+                target_from_me,
+                emoji: chosen.to_owned(),
+            };
+            outbox.send(Outgoing { session, login, peer, otid, payload }).ok();
+        }
+        let prev = self.reacting_to.take();
+        if let Some(t) = self.threads.get_mut(&thread) {
+            if let Some(ix) = t.messages.iter().position(|m| m.id == message_id) {
+                t.list.remeasure_items(ix..ix + 1);
+            }
+            if let Some((_, prev_id)) = prev
+                && prev_id != message_id
+                && let Some(ix) = t.messages.iter().position(|m| m.id == prev_id)
+            {
+                t.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        self.refresh(cx);
     }
 
     fn can_write(&self, chat: &Chat) -> bool {
@@ -822,14 +901,30 @@ impl RustMess {
         let is_group = chat.is_group;
         let empty = self.composer.read(cx).value().trim().is_empty();
         let can_write = self.can_write(chat);
+        let me = self.store.me();
+        let reacting_id = self
+            .reacting_to
+            .as_ref()
+            .filter(|(thread_id, _)| *thread_id == id)
+            .map(|(_, msg_id)| msg_id.clone());
 
         let messages = list(
             thread.list.clone(),
             cx.processor(move |this, ix: usize, _, cx| {
-                match this.threads.get(&id).filter(|thread| ix < thread.messages.len()) {
-                    Some(thread) => render_message(&thread.messages, ix, is_group, cx),
-                    None => Empty.into_any_element(),
-                }
+                let Some(thread) = this.threads.get(&id).filter(|t| ix < t.messages.len()) else {
+                    return Empty.into_any_element();
+                };
+                let picker_open = reacting_id.as_deref() == Some(thread.messages[ix].id.as_str());
+                render_message(
+                    id,
+                    &thread.messages,
+                    ix,
+                    is_group,
+                    me,
+                    can_write,
+                    picker_open,
+                    cx,
+                )
             }),
         )
         .size_full();
@@ -996,7 +1091,27 @@ fn open_link(url: &str, cx: &App) {
     }
 }
 
-fn render_message(messages: &[Message], ix: usize, is_group: bool, cx: &App) -> AnyElement {
+fn render_emoji(glyph: &str, size_px: f32) -> AnyElement {
+    match emoji::asset_path(glyph) {
+        Some(path) => img(SharedString::from(path))
+            .size(px(size_px))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => div().text_size(px(size_px - 2.)).line_height(px(size_px)).child(glyph.to_owned()).into_any_element(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_message(
+    thread_id: i64,
+    messages: &[Message],
+    ix: usize,
+    is_group: bool,
+    me: i64,
+    can_write: bool,
+    picker_open: bool,
+    cx: &mut Context<RustMess>,
+) -> AnyElement {
     let message = &messages[ix];
     let theme = cx.theme();
     let previous = ix.checked_sub(1).map(|ix| &messages[ix]);
@@ -1040,8 +1155,23 @@ fn render_message(messages: &[Message], ix: usize, is_group: bool, cx: &App) -> 
         .clone()
         .filter(|_| is_group && !own && new_sender);
     let text = message.text.clone().filter(|text| !text.is_empty() && !message.is_deleted);
-    let muted = if own { rgb(0xffffff).into() } else { theme.muted_foreground };
-    let reactions: String = message.reactions.values().map(String::as_str).collect();
+    let muted: Hsla = if own { rgb(0xffffff).into() } else { theme.muted_foreground };
+    let msg_id = message.id.clone();
+
+    // Group reactions by normalized emoji, preserving insertion order.
+    let mut grouped: Vec<(String, String, usize, bool)> = Vec::new();
+    for (&actor, raw) in &message.reactions {
+        let norm = emoji::normalize(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(entry) = grouped.iter_mut().find(|(k, _, _, _)| *k == norm) {
+            entry.2 += 1;
+            entry.3 |= actor == me;
+        } else {
+            grouped.push((norm, raw.clone(), 1, actor == me));
+        }
+    }
 
     let bubble = div()
         .id(SharedString::from(message.id.clone()))
@@ -1076,25 +1206,142 @@ fn render_message(messages: &[Message], ix: usize, is_group: bool, cx: &App) -> 
             div()
                 .text_xs()
                 .text_color(muted)
-                .child(format!("{} {reactions}", time.format("%H:%M")).trim_end().to_owned()),
+                .child(time.format("%H:%M").to_string()),
         );
 
-    let bubble = match text {
-        Some(text) => bubble
-            .context_menu(move |menu, _, _| {
-                let text = text.to_string();
-                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                }))
+    let copy_text = text.clone();
+    let react_id_ctx = msg_id.clone();
+    let is_deleted = message.is_deleted;
+    let this_weak = cx.weak_entity();
+    let bubble_elem = if copy_text.is_some() || (!is_deleted && can_write) {
+        bubble
+            .context_menu(move |mut menu, _, _| {
+                if !is_deleted && can_write {
+                    let msg_id = react_id_ctx.clone();
+                    let this = this_weak.clone();
+                    menu = menu.item(PopupMenuItem::new("React").on_click(move |_, _, cx| {
+                        this.update(cx, |this, cx| {
+                            this.toggle_reaction_picker(thread_id, msg_id.clone(), cx);
+                        })
+                        .ok();
+                    }));
+                }
+                if let Some(text) = &copy_text {
+                    let text = text.to_string();
+                    menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    }));
+                }
+                menu
             })
-            .into_any_element(),
-        None => bubble.into_any_element(),
+            .into_any_element()
+    } else {
+        bubble.into_any_element()
     };
+
+    let react_btn = (!message.is_deleted && can_write).then(|| {
+        let id_for_btn = msg_id.clone();
+        Button::new(SharedString::from(format!("react-btn-{msg_id}")))
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::FaceSlightlySmilingPlus).small())
+            .tooltip("React")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_reaction_picker(thread_id, id_for_btn.clone(), cx);
+            }))
+    });
+
+    let line = div().w_full().flex().items_center().gap_1();
+    let line = if own {
+        line.justify_end().children(react_btn).child(bubble_elem)
+    } else {
+        line.child(bubble_elem).children(react_btn)
+    };
+
+    let pills = (!grouped.is_empty()).then(|| {
+        div()
+            .w_full()
+            .pt_1()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .when(own, |row| row.justify_end())
+            .children(grouped.into_iter().enumerate().map(|(pi, (_, glyph, count, mine))| {
+                let id_for_pill = msg_id.clone();
+                let glyph_for_click = glyph.clone();
+                let bg: Hsla = if mine {
+                    rgba(0x0866ff2e).into()
+                } else {
+                    theme.secondary
+                };
+                let border: Hsla = if mine { rgb(OWN_BUBBLE).into() } else { theme.border };
+                div()
+                    .id(SharedString::from(format!("rx-{msg_id}-{pi}")))
+                    .px_2()
+                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .when(can_write, |pill| pill.cursor_pointer())
+                    .child(render_emoji(&glyph, 16.))
+                    .when(count > 1, |pill| pill.child(count.to_string()))
+                    .when(can_write, |pill| {
+                        pill.on_click(cx.listener(move |this, _, _, cx| {
+                            this.react(thread_id, id_for_pill.clone(), own, &glyph_for_click, cx);
+                        }))
+                    })
+            }))
+    });
+
+    let picker = picker_open.then(|| {
+        div()
+            .w_full()
+            .pt_1()
+            .flex()
+            .when(own, |row| row.justify_end())
+            .child(
+                div()
+                    .max_w(px(336.))
+                    .p_1p5()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow_md()
+                    .children(emoji::PICKER_REACTIONS.iter().enumerate().map(|(ei, &glyph)| {
+                        let id_for_pick = msg_id.clone();
+                        div()
+                            .id(SharedString::from(format!("pick-{msg_id}-{ei}")))
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.secondary))
+                            .child(render_emoji(glyph, 20.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.react(thread_id, id_for_pick.clone(), own, glyph, cx);
+                            }))
+                    })),
+            )
+    });
 
     row.children(sender.map(|name| {
         div().px_3().pb_1().text_xs().text_color(theme.muted_foreground).child(name)
     }))
-    .child(div().w_full().flex().when(own, |line| line.justify_end()).child(bubble))
+    .child(line)
+    .children(pills)
+    .children(picker)
     .into_any_element()
 }
 

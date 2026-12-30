@@ -64,12 +64,17 @@ pub struct Login {
     pub browser: String,
 }
 
+pub enum Payload {
+    Text(String),
+    Reaction { target_id: String, target_from_me: bool, emoji: String },
+}
+
 pub struct Outgoing {
     pub session: Session,
     pub login: Login,
     pub peer: i64,
     pub otid: i64,
-    pub text: String,
+    pub payload: Payload,
 }
 
 #[derive(Debug)]
@@ -394,6 +399,34 @@ fn nest(path: &[u64], body: &[u8]) -> Vec<u8> {
 
 fn application(text: &str, franking_key: &[u8; 32]) -> Vec<u8> {
     let mut consumer = nest(&[1, 1, 1, 1, 1], text.as_bytes());
+    varint_field(&mut consumer, 2, 1);
+    let mut metadata = Vec::new();
+    varint_field(&mut metadata, 5, 0);
+    varint_field(&mut metadata, 6, 0);
+    bytes_field(&mut metadata, 8, franking_key);
+    varint_field(&mut metadata, 9, 0);
+    let mut out = nest(&[1, 4, 2], &consumer);
+    bytes_field(&mut out, 2, &metadata);
+    out
+}
+
+fn reaction_application(
+    peer: &Jid,
+    target_id: &str,
+    target_from_me: bool,
+    emoji: &str,
+    timestamp_ms: i64,
+    franking_key: &[u8; 32],
+) -> Vec<u8> {
+    let mut key = Vec::new();
+    bytes_field(&mut key, 1, peer.to_string().as_bytes());
+    varint_field(&mut key, 2, u64::from(target_from_me));
+    bytes_field(&mut key, 3, target_id.as_bytes());
+    let mut reaction = Vec::new();
+    bytes_field(&mut reaction, 1, &key);
+    bytes_field(&mut reaction, 2, emoji.as_bytes());
+    varint_field(&mut reaction, 4, timestamp_ms as u64);
+    let mut consumer = nest(&[1, 1, 1, 16], &reaction);
     varint_field(&mut consumer, 2, 1);
     let mut metadata = Vec::new();
     varint_field(&mut metadata, 5, 0);
@@ -772,10 +805,10 @@ fn deliver(device: &mut Device, slot: &mut Option<Chat>, message: &Outgoing) -> 
         }
     };
     let chat = slot.as_mut().context("Not connected")?;
-    send_text(device, chat, devices, &people[0], message)
+    send_payload(device, chat, devices, &people[0], message)
 }
 
-fn send_text(
+fn send_payload(
     device: &mut Device,
     chat: &mut Chat,
     mut devices: Vec<(Jid, IdentityKey)>,
@@ -826,7 +859,19 @@ fn send_text(
     );
 
     let franking_key: [u8; 32] = rand::random();
-    let application = application(&message.text, &franking_key);
+    let (application, is_reaction) = match &message.payload {
+        Payload::Text(text) => (application(text, &franking_key), false),
+        Payload::Reaction { target_id, target_from_me, emoji } => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            (
+                reaction_application(peer, target_id, *target_from_me, emoji, now_ms, &franking_key),
+                true,
+            )
+        }
+    };
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &franking_key), &application);
     let padding = rand::random_range(1..=16u8);
     let padding = vec![padding; padding.into()];
@@ -841,7 +886,10 @@ fn send_text(
             CiphertextMessage::PreKeySignalMessage(_) => "pkmsg",
             _ => "msg",
         };
-        let enc = NodeBuilder::new("enc").attr("v", "3").attr("type", kind);
+        let mut enc = NodeBuilder::new("enc").attr("v", "3").attr("type", kind);
+        if is_reaction {
+            enc = enc.attr("decrypt-fail", "hide");
+        }
         let enc = enc.bytes(sealed.serialize()).build();
         copies.push(NodeBuilder::new("to").attr("jid", jid.clone()).children([enc]).build());
     }
@@ -849,14 +897,18 @@ fn send_text(
 
     let id = message.otid.to_string();
     let tag = NodeBuilder::new("franking_tag").bytes(tag.as_ref()).build();
+    let mut children = vec![
+        NodeBuilder::new("franking").children([tag]).build(),
+        NodeBuilder::new("participants").children(copies).build(),
+    ];
+    if is_reaction {
+        children.push(NodeBuilder::new("meta").attr("decrypt-fail", "hide").build());
+    }
     let stanza = NodeBuilder::new("message")
         .attr("id", id.as_str())
         .attr("to", peer.clone())
-        .attr("type", "text")
-        .children([
-            NodeBuilder::new("franking").children([tag]).build(),
-            NodeBuilder::new("participants").children(copies).build(),
-        ])
+        .attr("type", if is_reaction { "reaction" } else { "text" })
+        .children(children)
         .build();
     let answer = chat
         .send(&stanza)
@@ -1277,11 +1329,11 @@ mod tests {
                 login: login(5),
                 peer: 7,
                 otid,
-                text: "Cześć".into(),
+                payload: Payload::Text("Cześć".into()),
             };
             let people = [person("7"), person("5")];
             let devices = chat.devices(&people)?;
-            send_text(&mut device, &mut chat, devices, &people[0], &message)
+            send_payload(&mut device, &mut chat, devices, &people[0], &message)
         };
         send(1).unwrap();
         let saved = unseal(&[3; 32], fs::read(&path).unwrap()).unwrap();
@@ -1291,5 +1343,19 @@ mod tests {
         assert!(refused.contains("did not provide"), "{refused}");
         fs::remove_file(path).ok();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn encodes_reaction_readable_by_backup_amend() {
+        let app = reaction_application(&person("7"), "m1", false, "👍", 1_700_000_000_000, &[4; 32]);
+        let backup = [nest(&[1, 1], b"42"), nest(&[2], &app)].concat();
+        let mut msg = crate::store::Message::default();
+        assert!(!crate::backup::amend(&mut msg, &backup));
+        assert_eq!(msg.reactions.get(&42).map(String::as_str), Some("👍"));
+
+        let remove = reaction_application(&person("7"), "m1", false, "", 1_700_000_000_001, &[4; 32]);
+        let backup = [nest(&[1, 1], b"42"), nest(&[2], &remove)].concat();
+        assert!(!crate::backup::amend(&mut msg, &backup));
+        assert!(msg.reactions.is_empty());
     }
 }

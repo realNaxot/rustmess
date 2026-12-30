@@ -431,7 +431,7 @@ fn transport(
     Attachment { url, size, ..file(kind, None) }
 }
 
-fn amend(message: &mut Message, plain: &[u8]) -> bool {
+pub(crate) fn amend(message: &mut Message, plain: &[u8]) -> bool {
     let Some(payload) = at(plain, &PAYLOAD) else { return false };
     if at(payload, &ARMADILLO).and_then(|app| at(app, &[2, 1, 2, 102, 101])).is_some() {
         return true;
