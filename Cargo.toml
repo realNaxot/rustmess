@@ -10,9 +10,12 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 base64 = "0.22"
 chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+cpal = "0.15"
 flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
 futures = "0.3.34"
 gpui-kit = "1.2.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+open = "5.4"
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }

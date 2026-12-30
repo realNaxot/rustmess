@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod backup;
 mod e2ee;
 mod emoji;
 mod images;
 mod lightspeed;
+mod media;
 mod messenger;
 mod session;
 mod store;

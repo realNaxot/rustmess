@@ -13,7 +13,10 @@ use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, Nonce, RandomizedNonceKey},
     hmac,
 };
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD as BASE64, URL_SAFE},
+};
 use futures::{
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     executor::block_on,
@@ -41,6 +44,7 @@ use wacore_noise::{
 };
 
 use crate::{
+    media::{self, EncryptedMedia, MediaKind, PendingMedia},
     messenger::{self, Event},
     session::Session,
 };
@@ -67,6 +71,7 @@ pub struct Login {
 pub enum Payload {
     Text(String),
     Reaction { target_id: String, target_from_me: bool, emoji: String },
+    Media { media: PendingMedia, caption: String },
 }
 
 pub struct Outgoing {
@@ -438,6 +443,136 @@ fn reaction_application(
     out
 }
 
+fn media_application(
+    media: &PendingMedia,
+    caption: &str,
+    enc: &EncryptedMedia,
+    direct_path: &str,
+    object_id: &str,
+    now_secs: i64,
+    franking_key: &[u8; 32],
+) -> Vec<u8> {
+    let mut integral = Vec::new();
+    bytes_field(&mut integral, 1, &enc.file_sha256);
+    bytes_field(&mut integral, 2, &enc.media_key);
+    bytes_field(&mut integral, 3, &enc.file_enc_sha256);
+    bytes_field(&mut integral, 4, direct_path.as_bytes());
+    varint_field(&mut integral, 5, now_secs as u64);
+
+    let mut thumb = Vec::new();
+    let (tw, th) = if media.width > 0 && media.height > 0 {
+        let scale = (400.0 / media.width.max(media.height) as f32).min(1.0);
+        (((media.width as f32 * scale).round() as u32).max(1), ((media.height as f32 * scale).round() as u32).max(1))
+    } else {
+        (400, 400)
+    };
+    varint_field(&mut thumb, 3, tw.into());
+    varint_field(&mut thumb, 4, th.into());
+
+    let mut ancillary = Vec::new();
+    if media.kind != MediaKind::Video {
+        varint_field(&mut ancillary, 1, media.data.len() as u64);
+    }
+    bytes_field(&mut ancillary, 2, media.mime.as_bytes());
+    bytes_field(&mut ancillary, 3, &thumb);
+    if !object_id.is_empty() {
+        bytes_field(&mut ancillary, 4, object_id.as_bytes());
+    }
+
+    let mut wa_media = Vec::new();
+    bytes_field(&mut wa_media, 1, &integral);
+    bytes_field(&mut wa_media, 2, &ancillary);
+
+    let (field_num, msg_body) = match media.kind {
+        MediaKind::Image => {
+            let mut img_anc = Vec::new();
+            if media.height > 0 {
+                varint_field(&mut img_anc, 1, media.height.into());
+            }
+            if media.width > 0 {
+                varint_field(&mut img_anc, 2, media.width.into());
+            }
+            let mut transport = nest(&[1, 1], &wa_media);
+            bytes_field(&mut transport, 2, &img_anc);
+            let mut sub = Vec::new();
+            bytes_field(&mut sub, 1, &transport);
+            varint_field(&mut sub, 2, 1);
+            let mut msg = Vec::new();
+            bytes_field(&mut msg, 1, &sub);
+            if !caption.trim().is_empty() {
+                bytes_field(&mut msg, 2, &nest(&[1], caption.as_bytes()));
+            }
+            (2u64, msg)
+        }
+        MediaKind::Video => {
+            let mut vid_anc = Vec::new();
+            if media.duration_ms > 0 {
+                varint_field(&mut vid_anc, 1, media.duration_ms.div_ceil(1000).into());
+            }
+            if !caption.trim().is_empty() {
+                bytes_field(&mut vid_anc, 2, &nest(&[1], caption.as_bytes()));
+            }
+            if media.height > 0 {
+                varint_field(&mut vid_anc, 4, media.height.into());
+            }
+            if media.width > 0 {
+                varint_field(&mut vid_anc, 5, media.width.into());
+            }
+            let mut transport = nest(&[1, 1], &wa_media);
+            bytes_field(&mut transport, 2, &vid_anc);
+            let mut sub = Vec::new();
+            bytes_field(&mut sub, 1, &transport);
+            varint_field(&mut sub, 2, 1);
+            let mut msg = Vec::new();
+            bytes_field(&mut msg, 1, &sub);
+            if !caption.trim().is_empty() {
+                bytes_field(&mut msg, 2, &nest(&[1], caption.as_bytes()));
+            }
+            (9u64, msg)
+        }
+        MediaKind::Voice => {
+            let mut aud_anc = Vec::new();
+            if media.duration_ms > 0 {
+                varint_field(&mut aud_anc, 1, (media.duration_ms / 1000).max(1).into());
+            }
+            if !media.waveform.is_empty() {
+                bytes_field(&mut aud_anc, 4, &media.waveform);
+            }
+            let mut transport = nest(&[1, 1], &wa_media);
+            bytes_field(&mut transport, 2, &aud_anc);
+            let mut sub = Vec::new();
+            bytes_field(&mut sub, 1, &transport);
+            varint_field(&mut sub, 2, 1);
+            let mut msg = Vec::new();
+            bytes_field(&mut msg, 1, &sub);
+            varint_field(&mut msg, 2, 1); // PTT = true
+            (8u64, msg)
+        }
+        MediaKind::File => {
+            let mut transport = nest(&[1, 1], &wa_media);
+            bytes_field(&mut transport, 2, &[]);
+            let mut sub = Vec::new();
+            bytes_field(&mut sub, 1, &transport);
+            varint_field(&mut sub, 2, 1);
+            let mut msg = Vec::new();
+            bytes_field(&mut msg, 1, &sub);
+            bytes_field(&mut msg, 2, media.filename.as_bytes());
+            (7u64, msg)
+        }
+    };
+
+    let mut consumer = nest(&[1, 1, 1, field_num], &msg_body);
+    varint_field(&mut consumer, 2, 1);
+    let mut metadata = Vec::new();
+    varint_field(&mut metadata, 5, 0);
+    varint_field(&mut metadata, 6, 0);
+    bytes_field(&mut metadata, 8, franking_key);
+    varint_field(&mut metadata, 9, 0);
+    let mut out = nest(&[1, 4, 2], &consumer);
+    bytes_field(&mut out, 2, &metadata);
+    out
+}
+
 fn transport(application: &[u8], padding: &[u8], chat: Option<&Jid>) -> Vec<u8> {
     let mut payload = nest(&[1], application);
     varint_field(&mut payload, 2, 2);
@@ -728,6 +863,30 @@ impl Chat {
         }
     }
 
+    fn media_conn(&mut self) -> Result<(String, String)> {
+        let id = self.fresh_id();
+        let node = NodeBuilder::new("iq")
+            .attr("id", id.as_str())
+            .attr("type", "set")
+            .attr("to", server())
+            .attr("xmlns", "w:m")
+            .children([NodeBuilder::new("media_conn").build()])
+            .build();
+        self.send(&node)?;
+        let answer = self.wait(|node| node.tag == "iq" && attr(node, "id").as_ref() == Some(&id))?;
+        if attr(&answer, "type").as_deref() != Some("result") {
+            bail!("Facebook refused the media connection request");
+        }
+        let conn = answer.get_optional_child("media_conn").context("No media_conn in answer")?;
+        let auth = attr(conn, "auth").context("No media auth token")?;
+        let host = conn
+            .get_children_by_tag("host")
+            .filter_map(|h| attr(h, "hostname"))
+            .last()
+            .context("No media upload host")?;
+        Ok((host, auth))
+    }
+
     fn devices(&mut self, people: &[Jid]) -> Result<Vec<(Jid, IdentityKey)>> {
         let users = people.iter().map(|jid| NodeBuilder::new("user").attr("jid", jid.clone()));
         let users = NodeBuilder::new("users").children(users.map(NodeBuilder::build)).build();
@@ -768,14 +927,19 @@ fn read_frame(socket: &mut Socket, frames: &mut FrameDecoder) -> Result<Option<V
     }
 }
 
-pub fn start(device: Device) -> (mpsc::Sender<Outgoing>, UnboundedReceiver<Event>) {
+pub fn start(device: Device, agent: Agent) -> (mpsc::Sender<Outgoing>, UnboundedReceiver<Event>) {
     let (outgoing, inbox) = mpsc::channel();
     let (outbox, events) = unbounded();
-    std::thread::spawn(move || run(device, inbox, outbox));
+    std::thread::spawn(move || run(device, agent, inbox, outbox));
     (outgoing, events)
 }
 
-fn run(mut device: Device, inbox: mpsc::Receiver<Outgoing>, outbox: UnboundedSender<Event>) {
+fn run(
+    mut device: Device,
+    agent: Agent,
+    inbox: mpsc::Receiver<Outgoing>,
+    outbox: UnboundedSender<Event>,
+) {
     let mut chat = None;
     loop {
         let next = match &mut chat {
@@ -784,7 +948,7 @@ fn run(mut device: Device, inbox: mpsc::Receiver<Outgoing>, outbox: UnboundedSen
         };
         let error = match next {
             Ok(message) => {
-                let result = deliver(&mut device, &mut chat, &message);
+                let result = deliver(&mut device, &agent, &mut chat, &message);
                 let otid = message.otid;
                 outbox
                     .unbounded_send(match &result {
@@ -815,7 +979,12 @@ fn run(mut device: Device, inbox: mpsc::Receiver<Outgoing>, outbox: UnboundedSen
     }
 }
 
-fn deliver(device: &mut Device, slot: &mut Option<Chat>, message: &Outgoing) -> Result<()> {
+fn deliver(
+    device: &mut Device,
+    agent: &Agent,
+    slot: &mut Option<Chat>,
+    message: &Outgoing,
+) -> Result<()> {
     ensure!(device.state.user == message.login.user.to_string(), "This device belongs to another account.");
     let people = [person(&message.peer.to_string()), person(&device.state.user)];
     let known = slot.as_mut().and_then(|chat| chat.devices(&people).ok());
@@ -828,11 +997,50 @@ fn deliver(device: &mut Device, slot: &mut Option<Chat>, message: &Outgoing) -> 
         }
     };
     let chat = slot.as_mut().context("Not connected")?;
-    send_payload(device, chat, devices, &people[0], message)
+    send_payload(device, agent, chat, devices, &people[0], message)
+}
+
+fn upload_e2ee_media(
+    agent: &Agent,
+    chat: &mut Chat,
+    session: &Session,
+    media: &PendingMedia,
+) -> Result<(EncryptedMedia, String, String)> {
+    let enc = media::encrypt_e2ee_media(&media.data, media.kind)?;
+    let (host, auth) = chat.media_conn()?;
+    let token = URL_SAFE.encode(enc.file_enc_sha256);
+    let url = format!(
+        "https://{host}/wa-msgr/mms/{}/{}?auth={}&token={}",
+        media.kind.mms_type(),
+        percent(&token),
+        percent(&auth),
+        percent(&token)
+    );
+    let answer: Value = agent
+        .post(&url)
+        .header("Origin", "https://www.facebook.com")
+        .header("Referer", "https://www.facebook.com/")
+        .header("User-Agent", &session.user_agent)
+        .send(&enc.ciphertext)
+        .context("Could not upload encrypted attachment")?
+        .body_mut()
+        .read_json()
+        .context("Unknown answer from encrypted media server")?;
+    let direct_path = answer["direct_path"]
+        .as_str()
+        .context("Encrypted media upload returned no path")?
+        .to_owned();
+    let object_id = answer["object_id"]
+        .as_str()
+        .or_else(|| answer["handle"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    Ok((enc, direct_path, object_id))
 }
 
 fn send_payload(
     device: &mut Device,
+    agent: &Agent,
     chat: &mut Chat,
     mut devices: Vec<(Jid, IdentityKey)>,
     peer: &Jid,
@@ -882,8 +1090,8 @@ fn send_payload(
     );
 
     let franking_key: [u8; 32] = rand::random();
-    let (application, is_reaction) = match &message.payload {
-        Payload::Text(text) => (application(text, &franking_key), false),
+    let (application, msg_type, mediatype, hide_fail) = match &message.payload {
+        Payload::Text(text) => (application(text, &franking_key), "text", None, false),
         Payload::Reaction { target_id, target_from_me, emoji } => {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -891,7 +1099,31 @@ fn send_payload(
                 .as_millis() as i64;
             (
                 reaction_application(peer, target_id, *target_from_me, emoji, now_ms, &franking_key),
+                "reaction",
+                None,
                 true,
+            )
+        }
+        Payload::Media { media, caption } => {
+            let (enc, direct_path, object_id) =
+                upload_e2ee_media(agent, chat, &message.session, media)?;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            (
+                media_application(
+                    media,
+                    caption,
+                    &enc,
+                    &direct_path,
+                    &object_id,
+                    now_secs,
+                    &franking_key,
+                ),
+                "media",
+                Some(media.kind.media_type_attr()),
+                false,
             )
         }
     };
@@ -910,7 +1142,10 @@ fn send_payload(
             _ => "msg",
         };
         let mut enc = NodeBuilder::new("enc").attr("v", "3").attr("type", kind);
-        if is_reaction {
+        if let Some(mt) = mediatype {
+            enc = enc.attr("mediatype", mt);
+        }
+        if hide_fail {
             enc = enc.attr("decrypt-fail", "hide");
         }
         let enc = enc.bytes(sealed.serialize()).build();
@@ -924,13 +1159,13 @@ fn send_payload(
         NodeBuilder::new("franking").children([tag]).build(),
         NodeBuilder::new("participants").children(copies).build(),
     ];
-    if is_reaction {
+    if hide_fail {
         children.push(NodeBuilder::new("meta").attr("decrypt-fail", "hide").build());
     }
     let stanza = NodeBuilder::new("message")
         .attr("id", id.as_str())
         .attr("to", peer.clone())
-        .attr("type", if is_reaction { "reaction" } else { "text" })
+        .attr("type", msg_type)
         .children(children)
         .build();
     let answer = chat
@@ -1346,6 +1581,7 @@ mod tests {
         let policy = NoiseCertPolicy::DangerSkipCertChainVerify;
         let mut chat =
             Chat::log_in(socket, &device.state, &session(), &login(5), policy).unwrap();
+        let agent = Agent::config_builder().build().into();
         let mut send = |otid| {
             let message = Outgoing {
                 session: session(),
@@ -1356,7 +1592,7 @@ mod tests {
             };
             let people = [person("7"), person("5")];
             let devices = chat.devices(&people)?;
-            send_payload(&mut device, &mut chat, devices, &people[0], &message)
+            send_payload(&mut device, &agent, &mut chat, devices, &people[0], &message)
         };
         send(1).unwrap();
         let saved = unseal(&[3; 32], fs::read(&path).unwrap()).unwrap();
@@ -1380,5 +1616,39 @@ mod tests {
         let backup = [nest(&[1, 1], b"42"), nest(&[2], &remove)].concat();
         assert!(!crate::backup::amend(&mut msg, &backup));
         assert!(msg.reactions.is_empty());
+    }
+
+    #[test]
+    fn encodes_media_readable_by_backup_top_level() {
+        let mut links = HashMap::new();
+        links.insert("obj1", "/v/t62.1234?_nc_ht=scontent.xx");
+        for (kind, expected_kind, mime, fname) in [
+            (MediaKind::Image, crate::store::Kind::Image, "image/png", "p.png"),
+            (MediaKind::Video, crate::store::Kind::Video, "video/mp4", "v.mp4"),
+            (MediaKind::Voice, crate::store::Kind::Audio, "audio/ogg", "voice.ogg"),
+            (MediaKind::File, crate::store::Kind::File, "application/pdf", "doc.pdf"),
+        ] {
+            let m = PendingMedia {
+                kind,
+                data: b"data".to_vec(),
+                filename: fname.into(),
+                mime: mime.into(),
+                width: 100,
+                height: 200,
+                duration_ms: 3000,
+                waveform: vec![10, 20, 30],
+            };
+            let enc = media::encrypt_e2ee_media(&m.data, kind).unwrap();
+            let app = media_application(&m, "cap", &enc, "/v/t62.1234", "obj1", 1_700_000_000, &[1; 32]);
+            let backup = [nest(&[1, 1], b"42"), nest(&[2], &app)].concat();
+            let parsed = crate::backup::top_level(&backup, &links).unwrap();
+            assert_eq!(parsed.sender_id, 42);
+            assert_eq!(parsed.attachments.len(), 1);
+            assert_eq!(parsed.attachments[0].kind, expected_kind);
+            assert!(parsed.attachments[0].url.is_some());
+            if kind == MediaKind::File {
+                assert_eq!(parsed.attachments[0].filename.as_deref(), Some("doc.pdf"));
+            }
+        }
     }
 }

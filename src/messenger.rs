@@ -26,6 +26,7 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 
 pub enum Command {
     Send { thread: i64, otid: i64, text: String },
+    SendMedia { thread: i64, otid: i64, attachment_ids: Vec<i64>, text: String },
     React { thread: i64, message_id: String, reaction: String },
     Older { thread: i64, before_ms: i64, before_id: String },
     MarkRead { thread: i64, up_to_ms: i64 },
@@ -187,6 +188,9 @@ impl Worker {
                 let (otid, (stream, wire)) = match self.inbox.try_recv() {
                     Ok(Command::Send { thread, otid, text }) => {
                         (Some(otid), requests.send(thread, otid, &text))
+                    }
+                    Ok(Command::SendMedia { thread, otid, attachment_ids, text }) => {
+                        (Some(otid), requests.send_media(thread, otid, &attachment_ids, &text))
                     }
                     Ok(Command::React { thread, message_id, reaction }) => {
                         (None, requests.react(thread, &message_id, &reaction))
@@ -441,6 +445,32 @@ impl Requests {
         self.task("46", thread.to_string(), payload)
     }
 
+    fn send_media(
+        &mut self,
+        thread: i64,
+        otid: i64,
+        attachment_ids: &[i64],
+        text: &str,
+    ) -> (u16, Vec<u8>) {
+        let mut payload = json!({
+            "thread_id": thread,
+            "otid": otid.to_string(),
+            "source": 65537,
+            "send_type": 3,
+            "sync_group": 1,
+            "mark_thread_read": 1,
+            "attachment_fbids": attachment_ids,
+            "initiating_source": 1,
+            "skip_url_preview_gen": 0,
+            "text_has_links": 0,
+            "multitab_env": 0,
+        });
+        if !text.trim().is_empty() {
+            payload["text"] = json!(text);
+        }
+        self.task("46", thread.to_string(), payload)
+    }
+
     fn react(&mut self, thread: i64, message_id: &str, reaction: &str) -> (u16, Vec<u8>) {
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         let payload = json!({
@@ -643,5 +673,21 @@ mod tests {
         assert_eq!(payload["message_id"], "mid.123");
         assert_eq!(payload["reaction"], "❤️");
         assert_eq!(payload["sync_group"], 1);
+    }
+
+    #[test]
+    fn builds_a_media_send_request() {
+        let mut requests = Requests::new(&parse_page(PAGE).unwrap());
+        let (_, wire) = requests.send_media(7, 101, &[555, 666], "look");
+        let frames = Frame::decode_all(&wire).unwrap();
+        let Frame::Data { body, .. } = &frames[1] else { panic!() };
+        let outer: Value = serde_json::from_slice(body).unwrap();
+        let inner: Value = serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+        let task = &inner["tasks"][0];
+        assert_eq!(task["label"], "46");
+        let payload: Value = serde_json::from_str(task["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["send_type"], 3);
+        assert_eq!(payload["attachment_fbids"], json!([555, 666]));
+        assert_eq!(payload["text"], "look");
     }
 }

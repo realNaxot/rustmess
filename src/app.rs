@@ -26,9 +26,12 @@ use gpui_kit::{
 use ureq::Agent;
 
 use crate::{
+    audio,
     backup::{Backup, Keys},
     e2ee::{self, Device, Login, Outgoing, Payload},
     emoji,
+    images,
+    media::{self, MediaKind, PendingMedia},
     messenger::{self, Command, Connection, Event, Tokens},
     session::{self, Session},
     store::{Attachment, Chat, Delivery, Kind, Message, Store},
@@ -134,6 +137,10 @@ pub struct RustMess {
     emoji_category: emoji::Category,
     emoji_search: Entity<InputState>,
     emoji_scroll: UniformListScrollHandle,
+    attachments: Vec<PendingMedia>,
+    recorder: Option<audio::Recorder>,
+    recording_task: Task<()>,
+    uploading: bool,
 
     chats: Vec<Chat>,
     visible: Vec<usize>,
@@ -231,6 +238,10 @@ impl RustMess {
             emoji_category: emoji::Category::Smileys,
             emoji_search,
             emoji_scroll: UniformListScrollHandle::new(),
+            attachments: Vec::new(),
+            recorder: None,
+            recording_task: Task::ready(()),
+            uploading: false,
             chats: Vec::new(),
             visible: Vec::new(),
             chat_scroll: UniformListScrollHandle::new(),
@@ -342,12 +353,13 @@ impl RustMess {
                 open.await
             }
             .await;
+            let agent = this.read_with(cx, |this, _| this.agent.clone());
             let events = this.update(cx, |this, cx| {
                 this.busy = false;
                 cx.notify();
                 match opened {
                     Ok(device) => device.map(|device| {
-                        let (outbox, events) = e2ee::start(device);
+                        let (outbox, events) = e2ee::start(device, agent.expect("app alive"));
                         this.outbox = Some(outbox);
                         events
                     }),
@@ -648,11 +660,242 @@ impl RustMess {
         cx.notify();
     }
 
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select photos, videos, or files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let loaded = cx
+                .background_spawn(async move {
+                    paths.into_iter().map(|p| PendingMedia::from_path(&p)).collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for item in loaded {
+                    match item {
+                        Ok(media) => this.attachments.push(media),
+                        Err(err) => this.error = Some(err.to_string().into()),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recorder.is_some() {
+            return;
+        }
+        match audio::Recorder::start() {
+            Ok(recorder) => {
+                self.error = None;
+                self.recorder = Some(recorder);
+                self.recording_task = cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                if this.recorder.is_some() {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                self.error = Some(format!("Microphone error: {err:#}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        self.recorder = None;
+        self.recording_task = Task::ready(());
+        cx.notify();
+    }
+
+    fn send_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recorder) = self.recorder.take() else { return };
+        self.recording_task = Task::ready(());
+        if self.selected_chat().filter(|chat| self.can_write(chat)).is_none() {
+            return;
+        }
+        let (samples, sample_rate) = match recorder.take_samples() {
+            Ok(data) => data,
+            Err(err) => {
+                self.error = Some(format!("Voice message failed: {err:#}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let encoded = cx.background_spawn(async move { audio::encode_voice(samples, sample_rate) });
+        cx.spawn_in(window, async move |this, cx| {
+            let voice = encoded.await;
+            this.update_in(cx, |this, window, cx| {
+                this.attachments.push(voice);
+                this.send(window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_encrypted_attachment(
+        &mut self,
+        url: &str,
+        label: &str,
+        kind: Kind,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(uri) = url.parse::<http_client::Uri>() else {
+            self.error = Some("Invalid attachment URL".into());
+            cx.notify();
+            return;
+        };
+        let agent = self.agent.clone();
+        let fallback_ext = match kind {
+            Kind::Image => "jpg",
+            Kind::Video => "mp4",
+            Kind::Audio => "ogg",
+            _ => "bin",
+        };
+        let safe_name: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let filename = if safe_name.contains('.') && !safe_name.ends_with('.') {
+            safe_name
+        } else {
+            format!("{safe_name}.{fallback_ext}")
+        };
+        let task = cx.background_spawn(async move {
+            let bytes = images::fetch_and_decrypt(&agent, &uri)?;
+            let dir = std::env::temp_dir().join("rustmess-media");
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{:08x}-{filename}", rand::random::<u32>()));
+            fs::write(&path, bytes)?;
+            open::that_detached(&path)?;
+            anyhow::Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = task.await {
+                this.update(cx, |this, cx| {
+                    this.error = Some(format!("Could not open attachment: {err:#}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value();
         let Some(chat) = self.selected_chat().filter(|chat| self.can_write(chat)) else { return };
         let (thread, encrypted) = (chat.id, chat.encrypted);
-        if text.trim().is_empty() {
+        let pending = std::mem::take(&mut self.attachments);
+        if text.trim().is_empty() && pending.is_empty() {
+            return;
+        }
+        if !pending.is_empty() {
+            let label = if pending.len() == 1 {
+                format!("Sending {}…", pending[0].label_or_name())
+            } else {
+                format!("Sending {} attachments…", pending.len())
+            };
+            let caption = text.to_string();
+            let preview_text: SharedString = if caption.trim().is_empty() {
+                label.into()
+            } else {
+                caption.clone().into()
+            };
+            self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+            self.error = None;
+            if encrypted {
+                if let (Some(outbox), Some(session), Some(login), Some(peer)) =
+                    (&self.outbox, &self.session, &self.login, self.store.peer(thread))
+                {
+                    for (ix, item) in pending.into_iter().enumerate() {
+                        let otid = messenger::new_id();
+                        let cap = if ix == 0 { caption.clone() } else { String::new() };
+                        let local_text: SharedString = if !cap.trim().is_empty() {
+                            cap.clone().into()
+                        } else {
+                            item.label_or_name().into()
+                        };
+                        self.store.add_local(thread, otid, local_text);
+                        outbox
+                            .send(Outgoing {
+                                session: session.clone(),
+                                login: login.clone(),
+                                peer,
+                                otid,
+                                payload: Payload::Media { media: item, caption: cap },
+                            })
+                            .ok();
+                    }
+                }
+                self.refresh(cx);
+                self.threads[&thread].list.scroll_to_end();
+                return;
+            }
+            let (Some(session), Some(tokens)) = (self.session.clone(), self.tokens.clone()) else {
+                self.attachments = pending;
+                return;
+            };
+            let otid = messenger::new_id();
+            let user = self.store.me();
+            let agent = self.agent.clone();
+            self.store.add_local(thread, otid, preview_text);
+            self.uploading = true;
+            self.refresh(cx);
+            self.threads[&thread].list.scroll_to_end();
+            let upload = cx.background_spawn(async move {
+                let mut ids = Vec::with_capacity(pending.len());
+                for item in &pending {
+                    let fbid = media::upload_mercury(&agent, &session, &tokens, user, thread, item)?;
+                    ids.push(fbid);
+                }
+                anyhow::Ok(ids)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = upload.await;
+                this.update(cx, |this, cx| {
+                    this.uploading = false;
+                    match result {
+                        Ok(attachment_ids) => {
+                            this.command(Command::SendMedia {
+                                thread,
+                                otid,
+                                attachment_ids,
+                                text: caption,
+                            });
+                        }
+                        Err(err) => {
+                            this.store.take_local(otid);
+                            this.error = Some(format!("{err:#}").into());
+                        }
+                    }
+                    this.refresh(cx);
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
         let otid = messenger::new_id();
@@ -1227,11 +1470,123 @@ impl RustMess {
                 .border_t_1()
                 .border_color(theme.border)
                 .children(self.error.clone().map(|e| error_text(e, cx)))
-                .child(
+                .when(!self.attachments.is_empty(), |composer_box| {
+                    composer_box.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(self.attachments.iter().enumerate().map(|(ix, item)| {
+                                let icon = match item.kind {
+                                    MediaKind::Image => IconName::Image,
+                                    MediaKind::Video => IconName::Video,
+                                    MediaKind::Voice => IconName::Volume,
+                                    MediaKind::File => IconName::File,
+                                };
+                                let size_kb = (item.data.len() as f64 / 1024.0).max(1.0);
+                                let meta = if size_kb >= 1024.0 {
+                                    format!("{} ({:.1} MB)", item.filename, size_kb / 1024.0)
+                                } else {
+                                    format!("{} ({:.0} KB)", item.filename, size_kb)
+                                };
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .child(Icon::new(icon).xsmall())
+                                    .child(div().max_w(px(180.)).truncate().child(meta))
+                                    .child(
+                                        Button::new(("rm-att", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::X).xsmall())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if ix < this.attachments.len() {
+                                                    this.attachments.remove(ix);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })),
+                    )
+                })
+                .child(if let Some(recorder) = &self.recorder {
+                    let (elapsed, bars) = recorder.live_levels();
+                    let secs = elapsed.as_secs();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.danger)
+                        .bg(theme.secondary)
+                        .child(
+                            Button::new("rec-cancel")
+                                .ghost()
+                                .icon(Icon::new(IconName::Trash))
+                                .tooltip("Cancel recording")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_recording(cx))),
+                        )
+                        .child(div().size(px(8.)).rounded_full().bg(theme.danger))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{}:{:02}", secs / 60, secs % 60)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .children(bars.into_iter().map(|level| {
+                                    let h = 4.0 + (level as f32 / 255.0) * 18.0;
+                                    div().w(px(3.)).h(px(h)).rounded_full().bg(rgb(OWN_BUBBLE))
+                                })),
+                        )
+                        .child(
+                            Button::new("rec-send")
+                                .primary()
+                                .icon(Icon::new(IconName::SendHorizontal))
+                                .tooltip("Send voice message")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_recording(window, cx)
+                                })),
+                        )
+                        .into_any_element()
+                } else {
                     div()
                         .flex()
                         .items_end()
                         .gap_2()
+                        .child(
+                            Button::new("attach")
+                                .ghost()
+                                .icon(Icon::new(IconName::Paperclip))
+                                .tooltip("Attach photo, video, or file")
+                                .disabled(!can_write || self.uploading)
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
+                        )
+                        .child(
+                            Button::new("voice-rec")
+                                .ghost()
+                                .icon(Icon::new(IconName::Mic))
+                                .tooltip("Record voice message")
+                                .disabled(!can_write || self.uploading)
+                                .on_click(cx.listener(|this, _, _, cx| this.start_recording(cx))),
+                        )
                         .child(
                             Button::new("composer-emoji")
                                 .ghost()
@@ -1252,12 +1607,13 @@ impl RustMess {
                                 .primary()
                                 .icon(Icon::new(IconName::SendHorizontal))
                                 .tooltip("Send (Enter)")
-                                .disabled(empty || !can_write)
+                                .disabled((empty && self.attachments.is_empty()) || !can_write || self.uploading)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.send(window, cx)),
                                 ),
-                        ),
-                ),
+                        )
+                        .into_any_element()
+                }),
         )
     }
 }
@@ -1332,7 +1688,7 @@ fn render_message(
     cx: &mut Context<RustMess>,
 ) -> AnyElement {
     let message = &messages[ix];
-    let theme = cx.theme();
+    let theme = cx.theme().clone();
     let previous = ix.checked_sub(1).map(|ix| &messages[ix]);
     let time = message.timestamp.with_timezone(&Local);
     let new_day = previous
@@ -1423,7 +1779,12 @@ fn render_message(
         })
         .children(text.clone().map(|text| render_text(&message.id, text)))
         .children(
-            message.attachments.iter().enumerate().map(|(ix, file)| render_attachment(ix, file)),
+            message
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(ix, file)| render_attachment(ix, file, cx))
+                .collect::<Vec<_>>(),
         )
         .child(
             div()
@@ -1665,7 +2026,7 @@ fn render_text(id: &str, text: SharedString) -> AnyElement {
         .into_any_element()
 }
 
-fn render_attachment(ix: usize, file: &Attachment) -> AnyElement {
+fn render_attachment(ix: usize, file: &Attachment, cx: &mut Context<RustMess>) -> AnyElement {
     let label = file.filename.clone().unwrap_or_else(|| {
         match file.kind {
             Kind::Image => "Photo",
@@ -1682,7 +2043,15 @@ fn render_attachment(ix: usize, file: &Attachment) -> AnyElement {
     };
     let open = {
         let url = url.clone();
-        move |_: &ClickEvent, _: &mut Window, cx: &mut App| open_link(&url, cx)
+        let label = label.clone();
+        let kind = file.kind;
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if images::is_encrypted_url(&url) {
+                this.open_encrypted_attachment(&url, &label, kind, cx);
+            } else {
+                open_link(&url, cx);
+            }
+        })
     };
 
     if file.kind == Kind::Image {
@@ -1704,13 +2073,20 @@ fn render_attachment(ix: usize, file: &Attachment) -> AnyElement {
             .into_any_element();
     }
 
+    let icon = match file.kind {
+        Kind::Video => IconName::Video,
+        Kind::Audio => IconName::Volume,
+        Kind::File => IconName::File,
+        _ => IconName::Paperclip,
+    };
+
     div()
         .id(("file", ix))
         .flex()
         .items_center()
         .gap_2()
         .cursor_pointer()
-        .child(Icon::new(IconName::Paperclip).small())
+        .child(Icon::new(icon).small())
         .child(div().underline().child(label))
         .on_click(open)
         .into_any_element()

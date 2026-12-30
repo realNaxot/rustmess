@@ -322,7 +322,7 @@ const PAYLOAD: [u64; 2] = [2, 1];
 const CONSUMER: [u64; 4] = [4, 2, 1, 1];
 const ARMADILLO: [u64; 4] = [4, 7, 1, 1];
 
-fn top_level(plain: &[u8], links: &HashMap<&str, &str>) -> Option<Message> {
+pub(crate) fn top_level(plain: &[u8], links: &HashMap<&str, &str>) -> Option<Message> {
     let mut message = match at(plain, &PAYLOAD) {
         Some(payload) => content(payload, links),
         None => event("Zmiana w czacie"),
@@ -353,8 +353,12 @@ fn content(payload: &[u8], links: &HashMap<&str, &str>) -> Message {
             2 => with(string(body, &[2, 1]), vec![media(Kind::Image, body, (2, 1), links)]),
             12 => with(None, vec![media(Kind::Image, body, (3, 2), links)]),
             9 => with(string(body, &[2, 1]), vec![media(Kind::Video, body, (5, 4), links)]),
-            8 => with(None, vec![file(Kind::Audio, None)]),
-            7 => with(None, vec![file(Kind::File, string(body, &[2]))]),
+            8 => with(None, vec![media(Kind::Audio, body, (0, 0), links)]),
+            7 => {
+                let mut att = media(Kind::File, body, (0, 0), links);
+                att.filename = string(body, &[2]);
+                with(None, vec![att])
+            }
             4 | 11 => with(Some("Lokalizacja".into()), Vec::new()),
             _ => event(UNSUPPORTED),
         };
@@ -420,15 +424,22 @@ fn transport(
     links: &HashMap<&str, &str>,
 ) -> Attachment {
     let info = at(picture, &[1]).unwrap_or_default();
+    let scheme = match kind {
+        Kind::Image => "e2ee",
+        Kind::Video => "e2ee-video",
+        Kind::Audio => "e2ee-audio",
+        _ => "e2ee-file",
+    };
     let url = || {
         let key = at(info, &[1, 1, 1, 2])?;
         let id = str::from_utf8(at(info, &[1, 1, 2, 4])?).ok()?;
-        crate::images::encrypted_url(links.get(id)?, key)
+        crate::images::encrypted_url_with_scheme(scheme, links.get(id)?, key)
     };
-    let size = at(info, &[2])
+    let size = (size.0 != 0 && size.1 != 0)
+        .then(|| at(info, &[2]))
+        .flatten()
         .and_then(|extra| Some((number(extra, size.0)? as f32, number(extra, size.1)? as f32)));
-    let url = if kind == Kind::Image { url().map(Into::into) } else { None };
-    Attachment { url, size, ..file(kind, None) }
+    Attachment { url: url().map(Into::into), size, ..file(kind, None) }
 }
 
 pub(crate) fn amend(message: &mut Message, plain: &[u8]) -> bool {
